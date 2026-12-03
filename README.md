@@ -262,6 +262,9 @@ python scripts/pocket_flash.py --port COM4 --diagnostics
 
 This diagnostic variant is for hardware investigation; it **cannot** connect to Gemini. Flash the conversation firmware again to use the phone setup flow.
 
+> [!NOTE]
+> The [most recent NodeMCU firmware preview workflow](https://github.com/shreeharsh-patil/Esp-32-Node-MCU-Assistant/actions/runs/37941075433) built the firmware and verified the artifact checksums, but its release job failed. Use the local build instructions and do not assume a downloadable preview release was published by that run.
+
 ## 🧪 Current test status
 
 Based on the repository's [hardware](docs/pocket/HARDWARE_TESTS.md), [UI](docs/pocket/UI_VALIDATION.json), and [backend](backend/VALIDATION.md) validation records:
