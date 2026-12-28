@@ -3,6 +3,7 @@
 #include <atomic>
 #include <mutex>
 #include "audio_codec.h"
+#include "audio_math.h"
 
 class Application;
 
@@ -41,6 +42,8 @@ private:
     Application* application_;
     static constexpr int kChunk = 128;
     static constexpr int kDmaDescriptors = 8;
+    static constexpr int kVoiceFadeInSamples = 80;   // 5 ms raised-cosine de-click fade-in.
+    static constexpr uint32_t kVoiceIdleGapMs = 72;  // Exceeds 64 ms max TX DMA ring drain.
     bool ready_ = false;
     bool started_ = false;
     std::atomic<int> safe_volume_{80};
@@ -57,9 +60,15 @@ private:
     std::array<float, kChunk> voice_samples_{};
     float mic_dc_ = 0, speaker_previous_ = 0, speaker_filtered_ = 0;
     float speaker_gain_ = 2.0f;
+    pocket::BiquadState voice_hpf_{};
+    pocket::BiquadState voice_lpf_{};
+    float voice_applied_gain_ = -1.0f;
+    uint32_t last_voice_write_ms_ = 0;
+    int voice_fade_pos_ = 0;
     uint32_t last_read_ms_ = 0;
     std::mutex output_mutex_;
     std::mutex input_mutex_;
+    int WriteVoice(const int16_t* data, int samples, float output_gain, float voice_boost);
     int WriteSamples(const int16_t* data, int samples, float output_gain, float voice_boost = 1.0f);
     int ReadCaptured(int16_t* dest, int samples);
 };

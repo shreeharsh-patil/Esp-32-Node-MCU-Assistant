@@ -206,6 +206,7 @@ function renderVoice(mix, voice, note, startSec, durSec, vel, extra = {}) {
   const twoPi = 2 * Math.PI;
   const rng = extra.rng || null;
   let phase = 0;
+  let breathLp = 0;
 
   for (let i = startIdx; i < endIdx; i++) {
     const t = i / SAMPLE_RATE - startSec;
@@ -267,7 +268,9 @@ function renderVoice(mix, voice, note, startSec, durSec, vel, extra = {}) {
       }
       case 'bansuri': {
         const env = adsr(t, durSec, Math.min(0.055, durSec * 0.25), Math.min(0.14, durSec * 0.28), 0.35);
-        const breath = rng ? (rng() * 2 - 1) * 0.055 * Math.exp(-10 * t) : 0;
+        const rawBreath = rng ? (rng() * 2 - 1) : 0;
+        breathLp += 0.25 * (rawBreath - breathLp);
+        const breath = breathLp * 0.08 * Math.exp(-10 * t);
         sample = (Math.sin(phase) + 0.18 * Math.sin(phase * 2) + 0.05 * Math.sin(phase * 3) + breath) * env;
         break;
       }
@@ -315,6 +318,8 @@ function renderVoice(mix, voice, note, startSec, durSec, vel, extra = {}) {
 
 function renderPerc(mix, kind, startSec, vel, rng) {
   const durSec = kind === 'shaker' ? 0.045 : kind === 'brush' ? 0.085 : 0.16;
+  const attackSec = kind === 'wood' ? 0.002 : 0.004;
+  const releaseSec = kind === 'shaker' ? 0.006 : kind === 'brush' ? 0.008 : 0.012;
   const startIdx = Math.max(0, Math.floor(startSec * SAMPLE_RATE));
   const endIdx = Math.min(mix.length, Math.ceil((startSec + durSec) * SAMPLE_RATE));
   const twoPi = 2 * Math.PI;
@@ -325,22 +330,23 @@ function renderPerc(mix, kind, startSec, vel, rng) {
   for (let i = startIdx; i < endIdx; i++) {
     const t = i / SAMPLE_RATE - startSec;
     if (t < 0 || t >= durSec) continue;
+    const edgeEnv = adsr(t, durSec, attackSec, releaseSec);
     let sample = 0;
 
     if (kind === 'warmThump') {
       // Mid-bass punch that reads cleanly on a micro-speaker without rattling.
       const f = 148 + 90 * Math.exp(-26 * t);
       phase += (twoPi * f) / SAMPLE_RATE;
-      sample = (Math.sin(phase) + 0.32 * Math.sin(phase * 2)) * Math.exp(-16 * t) * Math.min(1, t / 0.004);
+      sample = (Math.sin(phase) + 0.32 * Math.sin(phase * 2)) * Math.exp(-16 * t) * edgeEnv;
     } else if (kind === 'wood') {
       const f = 560 + 260 * Math.exp(-55 * t);
       phase += (twoPi * f) / SAMPLE_RATE;
-      sample = Math.sin(phase) * Math.exp(-38 * t) * Math.min(1, t / 0.002);
+      sample = Math.sin(phase) * Math.exp(-38 * t) * edgeEnv;
     } else if (kind === 'tablaSoft') {
       const f = 330 + 62 * Math.exp(-22 * t);
       phase += (twoPi * f) / SAMPLE_RATE;
       sample = (Math.sin(phase) + 0.3 * Math.sin(phase * 2) * Math.exp(-18 * t)) *
-        Math.exp(-14 * t) * Math.min(1, t / 0.004);
+        Math.exp(-14 * t) * edgeEnv;
     } else {
       // Soft band-limited brushed noise.
       const raw = rng() * 2 - 1;
@@ -348,7 +354,7 @@ function renderPerc(mix, kind, startSec, vel, rng) {
       prev = raw;
       lp += 0.38 * (hp - lp);
       const decay = kind === 'shaker' ? 68 : 34;
-      sample = lp * Math.exp(-decay * t) * Math.min(1, t / 0.003);
+      sample = lp * Math.exp(-decay * t) * edgeEnv;
     }
 
     addSample(mix, i, sample * vel);
@@ -713,12 +719,19 @@ function finalizePcm(mix, lpfHz) {
   applyBiquad(mix, 'highpass', HPF_HZ);
   applyBiquad(mix, 'lowpass', lpfHz);
 
-  // Soft saturation before peak scaling to keep transients warm and controlled.
+  // Soft saturation before DC recentering and peak scaling to keep transients warm.
   const drive = 1.15;
   const driveNorm = Math.tanh(drive);
-  let peak = 0;
+  let sum = 0;
   for (let i = 0; i < mix.length; i++) {
     const v = Number.isFinite(mix[i]) ? Math.tanh(mix[i] * drive) / driveNorm : 0;
+    mix[i] = v;
+    sum += v;
+  }
+  const dc = mix.length ? sum / mix.length : 0;
+  let peak = 0;
+  for (let i = 0; i < mix.length; i++) {
+    const v = mix[i] - dc;
     mix[i] = v;
     const abs = Math.abs(v);
     if (abs > peak) peak = abs;

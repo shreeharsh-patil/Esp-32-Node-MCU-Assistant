@@ -80,6 +80,34 @@ test('every preset renders clean, bounded, soft-faded 24kHz mono PCM', () => {
   }
 });
 
+test('note transitions, percussion tails, chunk seams, and DC balance stay click-free across all presets', () => {
+  for (const style of MUSIC_STYLES) {
+    const result = generateFreeMusic(style);
+    const { samples } = concatSamples(result.chunks);
+    const chunkBoundaries = new Set();
+    let sampleOffset = 0;
+    for (const chunk of result.chunks) {
+      sampleOffset += chunk.length / 2;
+      if (sampleOffset < samples.length) chunkBoundaries.add(sampleOffset);
+    }
+    let sum = 0;
+    let maxDelta = 0;
+    let maxSeamDelta = 0;
+    for (let i = 0; i < samples.length; i++) {
+      sum += samples[i];
+      if (i > 0) {
+        const delta = Math.abs(samples[i] - samples[i - 1]);
+        if (delta > maxDelta) maxDelta = delta;
+        if (chunkBoundaries.has(i) && delta > maxSeamDelta) maxSeamDelta = delta;
+      }
+    }
+    const dc = sum / samples.length;
+    assert.ok(Math.abs(dc) < 0.0005, `${style} residual DC offset too high: ${dc}`);
+    assert.ok(maxDelta < 0.2, `${style} abrupt adjacent-sample jump: ${maxDelta}`);
+    assert.ok(maxSeamDelta < 0.12, `${style} abrupt chunk seam jump: ${maxSeamDelta}`);
+  }
+});
+
 test('duration is clamped strictly to 4..10s and BPM to 55..145', () => {
   const shortTrack = generateFreeMusic('lofi', { durationSeconds: 1, bpm: 20 });
   assert.equal(shortTrack.durationSeconds, 4);

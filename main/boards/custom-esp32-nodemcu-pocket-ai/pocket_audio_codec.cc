@@ -181,7 +181,107 @@ int PocketAudioCodec::ReadCaptured(int16_t* dest, int samples) {
 }
 
 int PocketAudioCodec::Write(const int16_t* data, int samples) {
-    return WriteSamples(data, samples, 0.80f, 2.0f);
+    return WriteVoice(data, samples, 0.80f, 2.0f);
+}
+
+int PocketAudioCodec::WriteVoice(const int16_t* data, int samples, float output_gain,
+                                 float voice_boost) {
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    if (!ready_ || !playback_.load() || !data || samples <= 0)
+        return 0;
+    const uint32_t start_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    // The TX DMA ring holds at most 64 ms (8 x 128 frames at 16 kHz). After any
+    // >72 ms gap it has drained to silence, so reset filter state and apply a
+    // 5 ms raised-cosine fade-in to eliminate start/underrun pops and clicks.
+    if (last_voice_write_ms_ == 0 || (start_ms - last_voice_write_ms_) > kVoiceIdleGapMs) {
+        voice_hpf_.Reset();
+        voice_lpf_.Reset();
+        voice_fade_pos_ = 0;
+        voice_applied_gain_ = -1.0f;
+    }
+    const float ceiling = std::min(std::clamp(output_gain, 0.0f, 0.80f), 0.65f);
+    int done = 0;
+    while (done < samples && playback_.load()) {
+        const int frames = std::min(kChunk, samples - done);
+        uint64_t squares = 0;
+        uint64_t tx_squares = 0;
+        uint32_t tx_peak = 0;
+        float block_peak = 0.0f;
+        for (int i = 0; i < frames; ++i) {
+            const int64_t sample = data[done + i];
+            squares += static_cast<uint64_t>(sample * sample);
+            const float normalized = static_cast<float>(data[done + i]) / 32768.0f;
+            const float hp = pocket::ProcessBiquad(normalized, pocket::kVoiceHpf160, voice_hpf_);
+            const float filtered = pocket::ProcessBiquad(hp, pocket::kVoiceLpf6000, voice_lpf_);
+            voice_samples_[i] = filtered;
+            block_peak = std::max(block_peak, std::abs(filtered));
+        }
+        const int volume = safe_volume_.load();
+        const float target_gain =
+            pocket::VoiceTargetGain(block_peak, volume, output_gain, voice_boost);
+        // On the first block after silence, start directly at the safe limited
+        // target gain; the raised-cosine fade-in handles the de-click onset.
+        const float start_gain = voice_applied_gain_ < 0.0f ? target_gain : voice_applied_gain_;
+        const float end_gain = voice_applied_gain_ < 0.0f
+                                   ? target_gain
+                                   : pocket::StepVoiceGain(start_gain, target_gain, frames);
+        // Ramp attacks over up to 48 samples (3 ms) to avoid step clicks while
+        // protecting most of the block linearly; ramp releases across the full
+        // chunk for C0-continuous, zipper-free gain motion.
+        const int ramp_samples = end_gain < start_gain ? std::min(frames, 48) : frames;
+        const float gain_delta = end_gain - start_gain;
+        const float inv_ramp = ramp_samples > 0 ? 1.0f / static_cast<float>(ramp_samples) : 0.0f;
+        for (int i = 0; i < frames; ++i) {
+            const float gain = i < ramp_samples
+                                   ? start_gain + gain_delta * static_cast<float>(i + 1) * inv_ramp
+                                   : end_gain;
+            const float fade =
+                voice_fade_pos_ < kVoiceFadeInSamples
+                    ? pocket::RaisedCosineFadeIn(voice_fade_pos_++, kVoiceFadeInSamples)
+                    : 1.0f;
+            const int32_t word = pocket::PackVoiceSpeaker(voice_samples_[i] * gain * fade, ceiling);
+            tx_words_[i * 2] = tx_words_[i * 2 + 1] = word;
+            const int64_t pcm = word / 65536;
+            tx_squares += static_cast<uint64_t>(pcm * pcm);
+            tx_peak = std::max(tx_peak, static_cast<uint32_t>(std::abs(pcm)));
+        }
+        voice_applied_gain_ = end_gain;
+        speaker_gain_ = end_gain;
+        const size_t expected = static_cast<size_t>(frames) * 8;
+        size_t accepted = 0;
+        for (int attempt = 0; attempt < 3 && accepted < expected && playback_.load(); ++attempt) {
+            size_t bytes = 0;
+            const auto err = i2s_channel_write(
+                tx_handle_, reinterpret_cast<const uint8_t*>(tx_words_.data()) + accepted,
+                expected - accepted, &bytes, 150);
+            if (bytes > expected - accepted) {
+                tx_errors_.fetch_add(1);
+                break;
+            }
+            accepted += bytes;
+            if (err != ESP_OK || accepted != expected)
+                tx_errors_.fetch_add(1);
+            if (err != ESP_OK && err != ESP_ERR_TIMEOUT)
+                break;
+        }
+        if (accepted != expected) {
+            done += static_cast<int>(accepted / 8);
+            playback_rms_.store(0);
+            last_voice_write_ms_ = 0;
+            break;
+        }
+        const uint32_t done_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        playback_rms_.store(static_cast<uint32_t>(
+            std::sqrt(static_cast<float>(squares) / static_cast<float>(frames))));
+        tx_rms_.store(static_cast<uint32_t>(
+            std::sqrt(static_cast<float>(tx_squares) / static_cast<float>(frames))));
+        tx_peak_.store(tx_peak);
+        playback_at_ms_.store(done_ms);
+        last_voice_write_ms_ = done_ms;
+        done += frames;
+    }
+    output_frames_.fetch_add(done);
+    return done;
 }
 
 int PocketAudioCodec::WriteSamples(const int16_t* data, int samples, float output_gain,

@@ -153,11 +153,11 @@ const checkTaskTool = {
 
 const drawImageTool = {
   name: 'draw_image',
-  description: 'Generate and display a clean custom vector drawing of any object, animal, vehicle, food, place, or idea on the 280x240 ESP32 screen (e.g. cat, rocket, car, house, pizza, robot, flower, tree). Use get_weather for weather cards and show_scene for the 12 built-in animated scenes; use draw_image for everything else. Works for English, Hindi, Marathi, and Hinglish requests.',
+  description: 'Generate and display a crisp flat-vector illustration (with gradient backdrop, curves, and outlines) of any object, animal, vehicle, food, place, or idea on the 280x240 ESP32 screen (e.g. cat, rocket, car, house, pizza, robot, flower, tree). Use get_weather for weather cards and show_scene for the 12 built-in animated scenes; use draw_image for everything else. Works for English, Hindi, Marathi, and Hinglish requests.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      prompt: { type: 'STRING', description: 'Concise English description of what to draw (1–200 characters)' },
+      prompt: { type: 'STRING', description: 'Concise English description of what to draw, optionally mentioning mood/colors (1–200 characters)' },
     },
     required: ['prompt'],
   },

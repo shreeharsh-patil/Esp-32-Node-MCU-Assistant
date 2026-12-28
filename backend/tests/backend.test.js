@@ -6,7 +6,7 @@ import WebSocket from 'ws';
 import OpusScript from 'opusscript';
 import { createBackend } from '../src/server.js';
 import { readConfig, authorized } from '../src/config.js';
-import { VoiceBridge } from '../src/bridge.js';
+import { VoiceBridge, softLimitSample } from '../src/bridge.js';
 
 // Provider doubles are restricted to tests. Production always uses Google Live.
 const config = readConfig({ PUBLIC_BASE_URL: 'https://assistant.example.com',
@@ -222,7 +222,7 @@ test('session renewal lets a reply finish before closing the device socket', asy
   assert.equal(messages.filter(Buffer.isBuffer).length, 17);
 });
 
-test('playback primes slow provider chunks within 120 ms and skips delay for ready or complete replies', async () => {
+test('playback primes slow provider chunks within 180 ms and skips delay for ready or complete replies', async () => {
   let now = 1000;
   const waits = [];
   const bridge = new VoiceBridge({ readyState: 1, bufferedAmount: 0, send() {}, close() {} }, {
@@ -231,21 +231,21 @@ test('playback primes slow provider chunks within 120 ms and skips delay for rea
   bridge.pcm = tone(1440, 24000);
   bridge.startReply();
   await bridge.primeReply();
-  assert.equal(now, 1120);
-  assert.equal(waits.length, 12);
+  assert.equal(now, 1180);
+  assert.equal(waits.length, 18);
   bridge.startReply(); // A still-active reply does not re-prime.
   await bridge.primeReply();
-  assert.equal(now, 1120);
+  assert.equal(now, 1180);
   bridge.speaking = false;
   bridge.startReply();
-  bridge.queue.push({ kind: 'audio', pcm: tone(7200, 24000) });
+  bridge.queue.push({ kind: 'audio', pcm: tone(10080, 24000) });
   await bridge.primeReply();
-  assert.equal(now, 1120); // Six frames available: no added delay.
+  assert.equal(now, 1180); // Eight frames available: no added delay.
   bridge.speaking = false;
   bridge.startReply();
   bridge.queue = [{ kind: 'complete' }];
   await bridge.primeReply();
-  assert.equal(now, 1120); // A one-frame completed answer plays immediately.
+  assert.equal(now, 1180); // A one-frame completed answer plays immediately.
   bridge.destroy();
   await bridge.worker;
 });
@@ -261,8 +261,8 @@ test('paced Opus stays bounded across provider pauses and decodes directly at th
   try {
     bridge.startReply();
     for (let i = 0; i < 18; i++) await bridge.sendFrame(tone(1440, 24000));
-    assert.equal(sent.filter(frame => frame.at === 1000).length, 7);
-    assert.equal(now, 1660); // 1080 ms speech sent with only a bounded 360 ms lead.
+    assert.equal(sent.filter(frame => frame.at === 1000).length, 9);
+    assert.equal(now, 1540); // 1080 ms speech sent with only a bounded 480 ms lead.
     for (const frame of sent) {
       const decoded = decoder.decode(frame.packet);
       assert.equal(decoded.length, 1920); // 960 samples, no separate resampler.
@@ -271,8 +271,8 @@ test('paced Opus stays bounded across provider pauses and decodes directly at th
     now += 3000; // A provider stall never creates an unlimited catch-up burst.
     const resumedAt = now;
     for (let i = 0; i < 18; i++) await bridge.sendFrame(tone(1440, 24000));
-    assert.equal(sent.filter(frame => frame.at === resumedAt).length, 7);
-    assert.equal(now, resumedAt + 660);
+    assert.equal(sent.filter(frame => frame.at === resumedAt).length, 9);
+    assert.equal(now, resumedAt + 540);
   } finally {
     bridge.destroy(); decoder.delete();
     await bridge.worker;
@@ -555,4 +555,108 @@ test('server onMessage returns boolean, survives backpressure without closing WS
   const [code] = await closed;
   assert.equal(code, 1009);
   assert.equal(f.reply({ turnComplete: true }), false);
+});
+
+test('softLimitSample and conditionFrame tame hot full-scale +/-32767 PCM, DC offset, and NaN without wrap', async () => {
+  assert.equal(softLimitSample(0), 0);
+  assert.equal(softLimitSample(0.5), 0.5);
+  assert.equal(softLimitSample(-0.6), -0.6);
+  assert.equal(softLimitSample(NaN), 0);
+  assert.equal(softLimitSample(Infinity), 0);
+  assert.ok(softLimitSample(1) > 0.75 && softLimitSample(1) < 0.8);
+  assert.ok(softLimitSample(-1) < -0.75 && softLimitSample(-1) > -0.8);
+  assert.ok(softLimitSample(100) <= 0.8 && softLimitSample(-100) >= -0.8);
+
+  const bridge = new VoiceBridge({ readyState: 1, bufferedAmount: 0, send() {}, close() {} });
+  try {
+    // Alternating full-scale rails hit HPF gain >1 before the soft limiter runs.
+    const hot = Buffer.alloc(2880);
+    for (let i = 0; i < 1440; i++) hot.writeInt16LE(i % 2 ? -32768 : 32767, i * 2);
+    bridge.resetReplyDsp();
+    const limited = bridge.conditionFrame(hot, 0);
+    assert.equal(limited.readInt16LE(0), 0); // 5 ms fade-in starts at exact zero.
+    let peak = 0;
+    for (let i = 0; i < 1440; i++) peak = Math.max(peak, Math.abs(limited.readInt16LE(i * 2)));
+    assert.ok(peak > 15000 && peak <= Math.ceil(0.8 * 32767), `unexpected peak ${peak}`);
+
+    // Constant DC step must decay smoothly via the 130 Hz 1-pole HPF.
+    const dc = Buffer.alloc(2880);
+    for (let i = 0; i < 1440; i++) dc.writeInt16LE(20000, i * 2);
+    bridge.resetReplyDsp();
+    const filtered = bridge.conditionFrame(dc, 0);
+    assert.equal(filtered.readInt16LE(0), 0);
+    assert.ok(Math.abs(filtered.readInt16LE(1439 * 2)) < 100);
+
+    // Partial-frame fade-out must hit exact zero at the seam and leave padding zeroed.
+    const tail = Buffer.alloc(2880);
+    for (let i = 0; i < 400; i++) tail.writeInt16LE(18000, i * 2);
+    bridge.resetReplyDsp();
+    bridge.fadeInIndex = 120;
+    const faded = bridge.conditionFrame(tail, 400);
+    assert.equal(faded.readInt16LE(399 * 2), 0);
+    for (let i = 400; i < 1440; i++) assert.equal(faded.readInt16LE(i * 2), 0);
+    assert.equal(bridge.lastOutputSample, 0);
+    assert.equal(bridge.hpfX, 0);
+    assert.equal(bridge.hpfY, 0);
+
+    // Abrupt-stop tail decay frame starts below startSample and ends at exact zero.
+    const decay = bridge.buildTailDecayFrame(16000);
+    assert.ok(decay.readInt16LE(0) > 15000 && decay.readInt16LE(0) < 16000);
+    assert.equal(decay.readInt16LE(191 * 2), 0);
+    assert.equal(decay.readInt16LE(1439 * 2), 0);
+  } finally {
+    bridge.destroy();
+    await bridge.worker;
+  }
+});
+
+test('AUDIO 32 kbps encoder handles hot multi-tone PCM, abrupt turnComplete decay, and DSP resets cleanly', async () => {
+  let now = 1000;
+  const packets = [];
+  const ws = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: value => { if (Buffer.isBuffer(value)) packets.push(Buffer.from(value)); },
+    close() {},
+  };
+  const bridge = new VoiceBridge(ws, { now: () => now, sleep: async ms => { now += ms; } });
+  const dec16 = new OpusScript(16000, 1, OpusScript.Application.AUDIO);
+  const dec24 = new OpusScript(24000, 1, OpusScript.Application.AUDIO);
+  try {
+    const hot = Buffer.alloc(1440 * 6 * 2);
+    for (let i = 0; i < 1440 * 6; i++) {
+      const s = Math.sin(2 * Math.PI * 300 * i / 24000) + 0.6 * Math.sin(2 * Math.PI * 1100 * i / 24000) +
+        0.4 * Math.sin(2 * Math.PI * 3200 * i / 24000);
+      hot.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(s * 28000))), i * 2);
+    }
+    // Deliver hot exact-multiple audio before turnComplete to exercise abrupt tail decay.
+    bridge.enqueue({ modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: hot.toString('base64') } }] } });
+    await until(() => packets.length === 6);
+    bridge.enqueue({ turnComplete: true });
+    await until(() => !bridge.speaking);
+    assert.ok(packets.length === 6 || packets.length === 7);
+    const avgBytes = packets.reduce((sum, p) => sum + p.length, 0) / packets.length;
+    assert.ok(avgBytes > 120 && avgBytes < 420, `unexpected avg Opus packet size: ${avgBytes}`);
+    for (const pkt of packets) {
+      assert.equal(dec16.decode(pkt).length, 1920);
+      const out24 = dec24.decode(pkt);
+      assert.equal(out24.length, 2880);
+      let clips = 0;
+      for (let i = 0; i < 1440; i++) if (Math.abs(out24.readInt16LE(i * 2)) >= 32767) clips++;
+      assert.ok(clips <= 2, `unexpected heavy Opus clipping: ${clips}`);
+    }
+    // cancelReply resets DSP state cleanly before the next reply.
+    bridge.hpfX = 0.5;
+    bridge.hpfY = -0.4;
+    bridge.fadeInIndex = 120;
+    bridge.lastOutputSample = 9000;
+    bridge.cancelReply({ sendStop: false });
+    assert.equal(bridge.hpfX, 0);
+    assert.equal(bridge.hpfY, 0);
+    assert.equal(bridge.fadeInIndex, 0);
+    assert.equal(bridge.lastOutputSample, 0);
+  } finally {
+    bridge.destroy(); dec16.delete(); dec24.delete();
+    await bridge.worker;
+  }
 });

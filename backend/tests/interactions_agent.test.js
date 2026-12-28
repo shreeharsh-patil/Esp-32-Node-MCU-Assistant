@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readConfig } from '../src/config.js';
 import { openGemini, instructionsWithMemory, geminiFailureKind, safeErrorSnippet } from '../src/gemini.js';
 import { ActivityHandling } from '@google/genai';
-import { searchWithGemini, submitTask, checkTask, sanitizeDrawingSpec, generateDrawing } from '../src/interactions_agent.js';
+import { searchWithGemini, submitTask, checkTask, sanitizeDrawingSpec, compileSvgToDrawingSpec, generateDrawing } from '../src/interactions_agent.js';
 import { searchWeb } from '../src/search.js';
 
 test('config validates optional AGENT_BASE_URL and GEMINI_TOOL_MODEL', () => {
@@ -392,15 +392,177 @@ test('sanitizeDrawingSpec validates, clamps, strips markdown, and bounds ops', (
   const opOnly = sanitizeDrawingSpec('c,140,120,30,ffd147;e,140,170,40,12,00d4aa');
   assert.ok(opOnly);
   assert.equal(opOnly.spec, 'draw:0b1224|c,140,120,30,ffd147;e,140,170,40,12,00d4aa');
+  const v2 = sanitizeDrawingSpec('draw:#0F172A-#38BDF8|a,140,120,40,300,60,4,ffd147,85;a,140,120,30,-90,90,3,ffffff;a,140,120,25,0,360,2,00ff88;k,140,120,50,30,f43f5e;b,20,20,80,60,12,3,22c55e,70');
+  assert.ok(v2);
+  assert.equal(v2.count, 5);
+  assert.equal(
+    v2.spec,
+    'draw:0f172a-38bdf8|a,140,120,40,300,420,4,ffd147,85;a,140,120,30,270,450,3,ffffff;a,140,120,25,0,360,2,00ff88;k,140,120,50,24,f43f5e;b,20,20,80,60,12,3,22c55e,70'
+  );
+  // Zero-length arc (start == end) is skipped cleanly.
+  assert.equal(sanitizeDrawingSpec('000000|a,140,120,40,90,90,4,ffffff'), null);
+  assert.equal(sanitizeDrawingSpec('000000|a,140,120,40,90,90,4,ffffff;c,10,10,5,fff'), null);
+  const v2AfterGood = sanitizeDrawingSpec('000000|c,10,10,5,fff;a,140,120,40,90,90,4,ffffff;k,140,120,20,2,0f8');
+  assert.equal(v2AfterGood.spec, 'draw:000000|c,10,10,5,ffffff;k,140,120,20,2,00ff88');
+  const shortGrad = sanitizeDrawingSpec('#123-#abc\nr,10,10,20,20,f00\nk,50,50,15,2,0f0');
+  assert.equal(shortGrad.spec, 'draw:112233-aabbcc|r,10,10,20,20,ff0000;k,50,50,15,2,00ff00');
   assert.equal(sanitizeDrawingSpec('not a drawing'), null);
   assert.equal(sanitizeDrawingSpec('000000|bad,1,2'), null);
   assert.equal(sanitizeDrawingSpec('000000|c,,,50,ff0000'), null);
   assert.equal(sanitizeDrawingSpec('000000|c,140,120,,ff0000'), null);
 });
 
-test('generateDrawing uses minimal thinking, generous token budget, and falls back to generateContent with attempt diagnostics', async () => {
+test('compileSvgToDrawingSpec compiles realistic cat, rocket, house, concave star, curves, viewBox, and enforces security caps', () => {
+  const catSvg = `<svg viewBox="0 0 280 240" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/><stop offset="100%" stop-color="#334155"/>
+    </linearGradient></defs>
+    <rect width="280" height="240" fill="url(#bg)"/>
+    <ellipse cx="140" cy="204" rx="64" ry="12" fill="black" opacity="0.22"/>
+    <path d="M185 180 C225 180 232 135 208 122" fill="none" stroke="coral" stroke-width="10"/>
+    <ellipse cx="140" cy="166" rx="46" ry="38" fill="cream" stroke="#1e293b" stroke-width="3"/>
+    <polygon points="94,96 86,52 124,78" fill="cream" stroke="#1e293b" stroke-width="3"/>
+    <polygon points="186,96 194,52 156,78" fill="cream" stroke="#1e293b" stroke-width="3"/>
+    <polygon points="98,86 94,64 114,77" fill="pink"/>
+    <polygon points="182,86 186,64 166,77" fill="pink"/>
+    <circle cx="140" cy="108" r="46" fill="cream" stroke="#1e293b" stroke-width="4"/>
+    <circle cx="122" cy="102" r="6" fill="#0f172a"/>
+    <circle cx="158" cy="102" r="6" fill="#0f172a"/>
+    <circle cx="124" cy="100" r="2" fill="white"/>
+    <circle cx="160" cy="100" r="2" fill="white"/>
+    <polygon points="134,114 146,114 140,121" fill="coral"/>
+    <path d="M126 128 Q140 140 154 128" fill="none" stroke="#1e293b" stroke-width="3"/>
+    <line x1="102" y1="112" x2="72" y2="108" stroke="#1e293b" stroke-width="2"/>
+    <line x1="102" y1="120" x2="72" y2="124" stroke="#1e293b" stroke-width="2"/>
+    <line x1="178" y1="112" x2="208" y2="108" stroke="#1e293b" stroke-width="2"/>
+    <line x1="178" y1="120" x2="208" y2="124" stroke="#1e293b" stroke-width="2"/>
+  </svg>`;
+  const cat = compileSvgToDrawingSpec(catSvg);
+  assert.ok(cat);
+  assert.match(cat.spec, /^draw:1e293b-334155\|/);
+  assert.ok(cat.count >= 18 && cat.count <= 112, `unexpected cat op count: ${cat.count}`);
+  assert.ok(cat.spec.length <= 3200);
+  // Head circle stroke offset: r=46 + sw/2=2 -> k,140,108,48,4,1e293b
+  assert.match(cat.spec, /;c,140,108,46,fffdd0;k,140,108,48,4,1e293b;/);
+  // Symmetric quadratic smile fitted cleanly into a native circular arc op!
+  assert.match(cat.spec, /;a,\d+,\d+,\d+,\d+,\d+,3,1e293b;/);
+
+  const rocketSvg = `<svg viewBox="0 0 280 240">
+    <defs><linearGradient id="space" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1026"/><stop offset="100%" stop-color="#1e3a8a"/>
+    </linearGradient></defs>
+    <rect width="100%" height="100%" fill="url(#space)"/>
+    <circle cx="52" cy="48" r="22" fill="gold"/>
+    <g transform="translate(140,120)">
+      <polygon points="-16,52 16,52 0,92" fill="orange"/>
+      <polygon points="-9,52 9,52 0,76" fill="yellow"/>
+      <polygon points="-28,16 -54,56 -22,48" fill="crimson"/>
+      <polygon points="28,16 54,56 22,48" fill="crimson"/>
+      <rect x="-28" y="-42" width="56" height="96" rx="22" fill="white" stroke="#0f172a" stroke-width="3"/>
+      <polygon points="-26,-34 26,-34 0,-84" fill="crimson"/>
+      <circle cx="0" cy="-6" r="14" fill="sky" stroke="navy" stroke-width="4"/>
+      <circle cx="-4" cy="-10" r="4" fill="white" opacity="0.8"/>
+    </g>
+  </svg>`;
+  const rocket = compileSvgToDrawingSpec(rocketSvg);
+  assert.ok(rocket);
+  assert.match(rocket.spec, /^draw:0b1026-1e3a8a\|/);
+  assert.match(rocket.spec, /;c,140,114,14,87ceeb;k,140,114,16,4,000080;/);
+  // Stroked rect expands outward by sw/2=1.5 -> b,110/111,76/77,...
+  assert.match(rocket.spec, /;b,111,77,59,99,24,3,0f172a;/);
+  assert.ok(rocket.count >= 10 && rocket.count <= 112);
+
+  const houseSvg = `<svg viewBox="0 0 280 240">
+    <defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#e0f2fe"/>
+    </linearGradient></defs>
+    <rect width="280" height="240" fill="url(#sky)"/>
+    <rect x="0" y="182" width="280" height="58" fill="#22c55e"/>
+    <path d="M20 120 A60 60 0 0 1 140 120" fill="none" stroke="coral" stroke-width="6"/>
+    <rect x="86" y="110" width="108" height="78" rx="4" fill="#fef3c7" stroke="#92400e" stroke-width="3"/>
+    <polygon points="74,114 140,56 206,114" fill="#dc2626"/>
+    <rect x="128" y="142" width="24" height="46" rx="4" fill="#78350f"/>
+    <rect x="98" y="126" width="22" height="20" rx="2" fill="skyblue" stroke="#78350f" stroke-width="2"/>
+    <rect x="160" y="126" width="22" height="20" rx="2" fill="skyblue" stroke="#78350f" stroke-width="2"/>
+    <rect x="218" y="138" width="14" height="48" fill="#78350f"/>
+    <circle cx="225" cy="124" r="24" fill="#15803d"/>
+  </svg>`;
+  const house = compileSvgToDrawingSpec(houseSvg);
+  assert.ok(house);
+  assert.match(house.spec, /^draw:38bdf8-e0f2fe\|/);
+  // Explicit SVG arc command compiles directly to native `a` op with +sw/2 outer radius (60 + 3 = 63).
+  assert.match(house.spec, /;a,80,120,63,180,360,6,ff7f50;/);
+
+  // Concave 5-point star (10 vertices -> ear-clipped into 8 triangles).
+  const starSvg = `<svg viewBox="0 0 280 240">
+    <rect width="280" height="240" fill="#0f172a"/>
+    <polygon points="140,30 164,92 230,96 178,136 196,200 140,164 84,200 102,136 50,96 116,92" fill="gold"/>
+  </svg>`;
+  const star = compileSvgToDrawingSpec(starSvg);
+  assert.ok(star);
+  const triCount = star.spec.split('|')[1].split(';').filter(op => op.startsWith('t,')).length;
+  assert.equal(triCount, 8);
+
+  // viewBox aspect-ratio scaling + centering (100x100 -> scale 2.4, offX=20, offY=0).
+  const vbSvg = `<svg viewBox="0 0 100 100">
+    <circle cx="50" cy="50" r="20" fill="rgb(255, 0, 128)"/>
+    <rect x="10" y="10" width="15" height="15" style="fill:teal;stroke:none"/>
+    <line x1="0" y1="90" x2="100" y2="90" stroke="#fff" stroke-width="2"/>
+  </svg>`;
+  const scaled = compileSvgToDrawingSpec(vbSvg);
+  assert.ok(scaled);
+  assert.match(scaled.spec, /;c,140,120,48,ff0080;|^draw:0b1224\|c,140,120,48,ff0080;/);
+  assert.match(scaled.spec, /r,44,24,36,36,008080/);
+  assert.match(scaled.spec, /l,20,216,260,216,5,ffffff/);
+
+  // Reversed gradient + minified arc flags + #rrggbbaa opacity + rgba.
+  const extrasSvg = `<svg viewBox="0 0 280 240">
+    <defs><linearGradient id="bg" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#111111"/><stop offset="100%" stop-color="#445566"/>
+    </linearGradient></defs>
+    <rect width="280" height="240" fill="url(#bg)"/>
+    <path d="M100 120 a20,20 0 0140,0" fill="none" stroke="#ff000080" stroke-width="4"/>
+    <circle cx="180" cy="120" r="18" fill="rgba(0, 255, 0, 0.5)"/>
+    <rect x="120" y="160" width="40" height="20" fill="navy"/>
+  </svg>`;
+  const extras = compileSvgToDrawingSpec(extrasSvg);
+  assert.ok(extras);
+  assert.match(extras.spec, /^draw:445566-111111\|/);
+  assert.match(extras.spec, /a,120,120,22,180,360,4,ff0000,50/);
+  assert.match(extras.spec, /c,180,120,18,00ff00,50/);
+
+  // Security: strips script/image/text/filter/foreignObject, rejects >24KB and blank/malformed SVGs.
+  const hostileSvg = `<svg viewBox="0 0 280 240">
+    <!-- comment -->
+    <script>alert(1)</script>
+    <image href="https://evil.example/x.png" width="280" height="240"/>
+    <foreignObject><div/></foreignObject>
+    <filter id="f"/>
+    <text x="10" y="20">NO TEXT</text>
+    <circle cx="100" cy="100" r="20" fill="red"/>
+    <circle cx="160" cy="100" r="20" fill="blue"/>
+    <rect x="80" y="140" width="100" height="30" fill="green"/>
+  </svg>`;
+  const safe = compileSvgToDrawingSpec(hostileSvg);
+  assert.ok(safe);
+  assert.equal(safe.count, 3);
+  assert.doesNotMatch(safe.spec, /script|evil|alert|NO TEXT/i);
+
+  assert.equal(compileSvgToDrawingSpec('<svg viewBox="0 0 280 240"><rect width="280" height="240" fill="#123456"/></svg>'), null);
+  assert.equal(compileSvgToDrawingSpec(`<svg viewBox="0 0 280 240">${'<circle cx="10" cy="10" r="2" fill="red"/>'.repeat(600)}</svg>`), null);
+  const giantPath = `<svg viewBox="0 0 280 240"><path d="M10 10 ${'l5 2 l5 -2 '.repeat(250)}" fill="none" stroke="white" stroke-width="2"/><circle cx="140" cy="120" r="20" fill="gold"/><circle cx="140" cy="120" r="8" fill="red"/></svg>`;
+  const bounded = compileSvgToDrawingSpec(giantPath);
+  assert.ok(bounded);
+  assert.ok(bounded.count <= 112);
+  assert.ok(bounded.spec.length <= 3200);
+  // Broken SVG must NOT fall back to bogus raw op parsing.
+  assert.equal(sanitizeDrawingSpec('<svg><circle cx="1" cy="2" r="3"/></svg> c,10,10,5,fff;c,20,20,5,fff'), null);
+});
+
+test('generateDrawing uses low thinking, 4096 token budget, SVG prompt, quality gate, and falls back with attempt diagnostics', async () => {
   let interactionParams = null;
   const fallbackModels = [];
+  const sampleSvg = '<svg viewBox="0 0 280 240"><rect width="280" height="240" fill="#0b1224"/><circle cx="140" cy="120" r="45" fill="#ffaa00"/><polygon points="140,30 110,90 170,90" fill="#ff3333"/><rect x="120" y="160" width="40" height="24" rx="4" fill="#e2e8f0"/></svg>';
   const mockAi = {
     interactions: {
       create: async params => {
@@ -411,21 +573,23 @@ test('generateDrawing uses minimal thinking, generous token budget, and falls ba
     models: {
       generateContent: async params => {
         fallbackModels.push({ model: params.model, config: params.config });
-        return { text: 'Sure!\n0b1224|c,140,120,45,ffaa00\nt,140,30,110,90,170,90,ff3333' };
+        return { text: `\`\`\`svg\n${sampleSvg}\n\`\`\`` };
       },
     },
   };
   const drawing = await generateDrawing(mockAi, 'a rocket '.repeat(40));
-  assert.equal(interactionParams.generation_config.thinking_level, 'minimal');
-  assert.equal(interactionParams.generation_config.max_output_tokens, 2048);
-  assert.match(interactionParams.system_instruction, /10 to 24 intentional geometric shapes/);
-  assert.match(interactionParams.system_instruction, /NO random scattered circles/);
+  assert.equal(interactionParams.generation_config.thinking_level, 'low');
+  assert.equal(interactionParams.generation_config.max_output_tokens, 4096);
+  assert.match(interactionParams.system_instruction, /<svg viewBox="0 0 280 240"/);
+  assert.match(interactionParams.system_instruction, /linearGradient/);
+  assert.match(interactionParams.system_instruction, /12 to 28 clean semantic SVG elements/);
+  assert.match(interactionParams.system_instruction, /NO <text>/);
   assert.equal(fallbackModels.length, 1);
   assert.equal(fallbackModels[0].model, 'gemini-helium');
-  assert.equal(fallbackModels[0].config.maxOutputTokens, 2048);
-  assert.equal(fallbackModels[0].config.thinkingConfig.thinkingLevel, 'MINIMAL');
-  assert.equal(drawing.shapes, 2);
-  assert.match(drawing.spec, /^draw:0b1224\|c,140,120,45,ffaa00;t,140,30,110,90,170,90,ff3333$/);
+  assert.equal(fallbackModels[0].config.maxOutputTokens, 4096);
+  assert.equal(fallbackModels[0].config.thinkingConfig.thinkingLevel, 'LOW');
+  assert.equal(drawing.shapes, 3);
+  assert.match(drawing.spec, /^draw:0b1224\|c,140,120,45,ffaa00;t,170,90,110,90,140,30,ff3333;r,120,160,40,24,e2e8f0,4$/);
 
   const failingAi = {
     interactions: { create: async () => { throw Object.assign(new Error('boom'), { status: 500 }); } },
@@ -437,19 +601,20 @@ test('generateDrawing uses minimal thinking, generous token budget, and falls ba
   assert.match(failed.error, /helium\/ix:500/);
   assert.match(failed.error, /3\.5-flash-lite\/gc:500/);
 
-  const ixFailed403 = await generateDrawing({
-    interactions: { create: async () => ({ status: 'failed', error: { status: 403, message: 'model blocked' } }) },
+  // Quality gate: rejects <3 ops and single giant blank rect, falling back cleanly.
+  const ixLowQuality = await generateDrawing({
+    interactions: { create: async () => ({ output_text: '0b1224|c,140,120,40,ffaa00;c,160,120,10,fff' }) },
     models: {
       generateContent: async params => {
         if (params.model === 'gemini-3.5-flash-lite') {
-          return { text: '0b1224|c,140,120,40,ffaa00' };
+          return { text: '0b1224|c,140,120,40,ffaa00;c,130,110,6,fff;c,150,110,6,fff' };
         }
-        throw Object.assign(new Error('model blocked'), { status: 403 });
+        return { text: '0b1224|r,0,0,280,240,112233;r,2,2,276,236,223344;r,4,4,272,232,334455' };
       },
     },
   }, 'sun', { timeoutMs: 2000 });
-  assert.equal(ixFailed403.model, 'gemini-3.5-flash-lite');
-  assert.equal(ixFailed403.shapes, 1);
+  assert.equal(ixLowQuality.model, 'gemini-3.5-flash-lite');
+  assert.equal(ixLowQuality.shapes, 3);
 });
 
 test('searchWithGemini falls back to generateContent with googleSearch grounding', async () => {
@@ -490,12 +655,12 @@ test('generateDrawing and draw_image tool send compact draw spec and report disp
     interactions: {
       create: async params => {
         assert.equal(params.model, 'gemini-helium');
-        return { output_text: '0b1224|c,140,120,45,ffaa00;t,140,30,110,90,170,90,ff3333' };
+        return { output_text: '0b1224|c,140,120,45,ffaa00;t,140,30,110,90,170,90,ff3333;r,120,160,40,20,ffffff' };
       },
     },
   };
   const drawing = await generateDrawing(mockAi, 'a rocket');
-  assert.equal(drawing.shapes, 2);
+  assert.equal(drawing.shapes, 3);
   assert.match(drawing.spec, /^draw:0b1224\|/);
 
   const sent = [];

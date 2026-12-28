@@ -4,9 +4,20 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const FRAME_SAMPLES = 1440; // 60 ms at the provider's 24 kHz output rate.
 const FRAME_MS = 60;
-const PLAYBACK_LEAD_MS = 360; // Six compressed frames, within the ESP32's 20-frame queue.
-const STARTUP_WAIT_MS = 120; // Bound extra first-audio latency when the provider starts slowly.
+const PLAYBACK_LEAD_MS = 480; // Eight compressed frames, within the ESP32's 20-frame queue.
+const STARTUP_WAIT_MS = 180; // Bound extra first-audio latency when the provider starts slowly.
 const FRAME_BYTES = FRAME_SAMPLES * 2;
+const OPUS_BITRATE_BPS = 32000; // ~240 B/frame: clean sibilants and music without crackle.
+const OPUS_RESET_STATE = 4028; // libopus OPUS_RESET_STATE CTL.
+const HPF_HZ = 130; // Gentle 1-pole DC/sub-bass rolloff to stop tiny 0.5W speaker rattle.
+const HPF_R = Math.exp((-2 * Math.PI * HPF_HZ) / 24000);
+const HPF_G = (1 + HPF_R) / 2;
+const LIMITER_KNEE = 0.60; // Normal speech and free_music (<=0.55) pass through linearly.
+const LIMITER_CEIL = 0.80; // Headroom keeps Opus MDCT ringing from clipping internally.
+const LIMITER_HEADROOM = LIMITER_CEIL - LIMITER_KNEE;
+const FADE_IN_SAMPLES = 120; // 5 ms raised-cosine de-click at reply start.
+const FADE_OUT_SAMPLES = 192; // 8 ms raised-cosine de-click at reply end / padding seam.
+const TAIL_DECAY_THRESHOLD = 256; // Emit a decay tail only on abrupt mid-wave turnComplete.
 const MAX_PACKET = OpusScript.MAX_PACKET_SIZE;
 const MAX_PCM_CHUNK = 65536;
 // Gemini may emit PCM faster than the 60 ms device playback cadence. Keep a
@@ -16,6 +27,13 @@ const MAX_PENDING_EVENTS = 1024;
 const TEXT_LIMIT = 400;
 const SPEAKING_TIMEOUT_MS = 12000;
 const NO_AUDIO_TIMEOUT_MS = 8000;
+
+export function softLimitSample(sample) {
+  if (!Number.isFinite(sample)) return 0;
+  const abs = Math.abs(sample);
+  if (abs <= LIMITER_KNEE) return sample;
+  return Math.sign(sample) * (LIMITER_KNEE + LIMITER_HEADROOM * Math.tanh((abs - LIMITER_KNEE) / LIMITER_HEADROOM));
+}
 
 export function validHello(message) {
   const audio = message?.audio_params;
@@ -34,8 +52,13 @@ export class VoiceBridge {
     this.speakingTimeoutMs = timing.speakingTimeoutMs ?? SPEAKING_TIMEOUT_MS;
     this.noAudioTimeoutMs = timing.noAudioTimeoutMs ?? Math.min(this.speakingTimeoutMs, NO_AUDIO_TIMEOUT_MS);
     this.decoder = new OpusScript(16000, 1, OpusScript.Application.VOIP);
-    this.encoder = new OpusScript(24000, 1, OpusScript.Application.VOIP);
-    this.encoder.setBitrate(24000);
+    this.encoder = new OpusScript(24000, 1, OpusScript.Application.AUDIO);
+    this.encoder.setBitrate(OPUS_BITRATE_BPS);
+    this.hpfX = 0;
+    this.hpfY = 0;
+    this.fadeInIndex = 0;
+    this.lastOutputSample = 0;
+    this.encodePcm = Buffer.allocUnsafe(FRAME_BYTES);
     this.queue = [];
     this.pendingBytes = 0;
     this.pcm = Buffer.alloc(0);
@@ -126,6 +149,73 @@ export class VoiceBridge {
     this.speakingWatchdog.unref?.();
   }
 
+  resetReplyDsp() {
+    this.hpfX = 0;
+    this.hpfY = 0;
+    this.fadeInIndex = 0;
+    this.lastOutputSample = 0;
+    if (!this.closed && this.encoder) this.encoder.encoderCTL(OPUS_RESET_STATE);
+  }
+
+  hasPendingCompleteWithoutAudio() {
+    for (const event of this.queue) {
+      if (event.kind === 'audio') return false;
+      if (event.kind === 'complete') return true;
+    }
+    return false;
+  }
+
+  conditionFrame(pcm, fadeOutValidSamples = 0) {
+    const doFadeOut = fadeOutValidSamples > 0;
+    const validSamples = doFadeOut ? Math.min(FRAME_SAMPLES, fadeOutValidSamples) : FRAME_SAMPLES;
+    const fadeOutCount = doFadeOut ? Math.min(FADE_OUT_SAMPLES, validSamples) : 0;
+    const fadeOutStart = validSamples - fadeOutCount;
+    for (let i = 0; i < validSamples; i++) {
+      const x = pcm.readInt16LE(i * 2) / 32768;
+      let y = HPF_G * (x - this.hpfX) + HPF_R * this.hpfY;
+      if (!Number.isFinite(y)) {
+        y = 0;
+        this.hpfX = 0;
+        this.hpfY = 0;
+      } else {
+        this.hpfX = x;
+        this.hpfY = y;
+      }
+      y = softLimitSample(y);
+      if (this.fadeInIndex < FADE_IN_SAMPLES) {
+        y *= FADE_IN_SAMPLES <= 1 ? 0 : 0.5 - 0.5 * Math.cos((Math.PI * this.fadeInIndex) / (FADE_IN_SAMPLES - 1));
+        this.fadeInIndex++;
+      }
+      if (doFadeOut && i >= fadeOutStart) {
+        const idx = i - fadeOutStart;
+        y *= fadeOutCount <= 1 ? 0 : 0.5 + 0.5 * Math.cos((Math.PI * idx) / (fadeOutCount - 1));
+      }
+      const out = Math.max(-32768, Math.min(32767, Math.round(y * 32767)));
+      this.encodePcm.writeInt16LE(out, i * 2);
+      this.lastOutputSample = out;
+    }
+    if (doFadeOut) {
+      this.encodePcm.fill(0, validSamples * 2);
+      this.hpfX = 0;
+      this.hpfY = 0;
+      this.lastOutputSample = 0;
+    }
+    return this.encodePcm;
+  }
+
+  buildTailDecayFrame(startSample) {
+    for (let i = 0; i < FADE_OUT_SAMPLES; i++) {
+      const env = 0.5 + 0.5 * Math.cos((Math.PI * (i + 1)) / FADE_OUT_SAMPLES);
+      const out = Math.max(-32768, Math.min(32767, Math.round(startSample * env)));
+      this.encodePcm.writeInt16LE(out, i * 2);
+    }
+    this.encodePcm.fill(0, FADE_OUT_SAMPLES * 2);
+    this.hpfX = 0;
+    this.hpfY = 0;
+    this.lastOutputSample = 0;
+    return this.encodePcm;
+  }
+
   cancelReply({ sendStop = false, reason = 'interrupted' } = {}) {
     const wasSpeaking = this.speaking;
     this.replyGeneration++;
@@ -146,6 +236,7 @@ export class VoiceBridge {
       this.pendingBytes = bytes;
     }
     this.pcm = Buffer.alloc(0);
+    this.resetReplyDsp();
     this.replyFrames = 0;
     this.replyPrimed = false;
     this.firstProviderAudioAt = null;
@@ -267,6 +358,7 @@ export class VoiceBridge {
     if (this.speaking) return;
     this.speaking = true;
     this.listening = false;
+    this.resetReplyDsp();
     this.nextAudioAt = this.now() - PLAYBACK_LEAD_MS;
     this.replyPrimed = false;
     this.replyFrames = 0;
@@ -297,10 +389,10 @@ export class VoiceBridge {
     }
   }
 
-  async sendFrame(pcm, generation = this.replyGeneration) {
+  async sendFrame(pcm, generation = this.replyGeneration, options = {}) {
     if (this.closed || generation !== this.replyGeneration) return;
     // An exactly real-time sender leaves no audio ready when a Wi-Fi packet is
-    // late. Start each burst up to six frames ahead, then pace the stream.
+    // late. Start each burst up to eight frames ahead, then pace the stream.
     // Clamp the lead after provider pauses so a large reply cannot flood the
     // ESP32's bounded decode queue.
     const now = this.now();
@@ -309,7 +401,10 @@ export class VoiceBridge {
     if (wait > 0) await this.delay(wait, generation);
     if (this.closed || generation !== this.replyGeneration) return;
     if (this.ws.bufferedAmount > 65536) throw new Error('Device output backpressure');
-    this.ws.send(this.encoder.encode(pcm, FRAME_SAMPLES));
+    const conditioned = options.tailDecayFrom !== undefined
+      ? this.buildTailDecayFrame(options.tailDecayFrom)
+      : this.conditionFrame(pcm, options.fadeOutValidSamples || 0);
+    this.ws.send(this.encoder.encode(conditioned, FRAME_SAMPLES));
     if (this.replyFrames++ === 0 && this.firstProviderAudioAt !== null) {
       this.startupMs = Math.max(0, this.now() - this.firstProviderAudioAt);
     }
@@ -349,17 +444,22 @@ export class VoiceBridge {
           while (this.pcm.length >= FRAME_BYTES && !this.closed && generation === this.replyGeneration) {
             const frame = this.pcm.subarray(0, FRAME_BYTES);
             this.pcm = this.pcm.subarray(FRAME_BYTES);
-            await this.sendFrame(frame, generation);
+            const fadeOutValidSamples = this.pcm.length === 0 && this.hasPendingCompleteWithoutAudio()
+              ? FRAME_SAMPLES : 0;
+            await this.sendFrame(frame, generation, fadeOutValidSamples ? { fadeOutValidSamples } : undefined);
           }
           // Do not retain a view into a large provider buffer between chunks.
           if (generation === this.replyGeneration) this.pcm = Buffer.from(this.pcm);
         } else if (event.kind === 'complete') {
           this.inputTranscript = '';
           if (this.pcm.length) {
+            const validSamples = this.pcm.length / 2;
             const padded = Buffer.alloc(FRAME_BYTES);
             this.pcm.copy(padded);
             this.pcm = Buffer.alloc(0);
-            await this.sendFrame(padded, generation);
+            await this.sendFrame(padded, generation, { fadeOutValidSamples: validSamples });
+          } else if (this.speaking && this.replyFrames > 0 && Math.abs(this.lastOutputSample) > TAIL_DECAY_THRESHOLD) {
+            await this.sendFrame(null, generation, { tailDecayFrom: this.lastOutputSample });
           }
           if (this.closed || generation !== this.replyGeneration) continue;
           this.clearSpeakingWatchdog();
