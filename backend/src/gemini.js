@@ -119,7 +119,7 @@ const sceneTool = {
 
 const geminiSearchTool = {
   name: 'search_with_gemini',
-  description: 'Search the live web using Google Search via Gemini Interactions API (default model gemini-4-neon). Use this for current events, news, sports scores, stock/gold prices, product details, places, and real-time facts.',
+  description: 'Search the live web using Google Search via Gemini Interactions API with automatic fallback to generateContent, Firecrawl (if configured), Google News RSS headlines, and Wikipedia Search. Use this for current events, news, sports scores, stock/gold prices, product details, places, and real-time facts.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -197,7 +197,7 @@ Understand requests in English, Hindi, Marathi, or Hinglish for every tool:
 - Time: call get_current_time (e.g. "what time", "कितने बजे हैं", "किती वाजले").
 - Weather: call get_weather with the city name (prefer English ASCII if known; common Devanagari Indian city names work) for requests like weather, "मौसम कैसा है", "हवामान कसे आहे", "पाऊस पडेल का", "aaj barish hogi kya". When the display is available, get_weather automatically shows the live weather screen; speak a crisp forecast and only say it is shown on screen if displayed is true. Never read raw wire specs aloud.
 - Facts & math: use lookup_wikipedia for encyclopedia facts, calculate for arithmetic, convert_currency for currency conversion.
-- Web search: for current events, news, sports scores, prices ("सोन्याचा भाव", "gold price"), places, or product details, call search_with_gemini (or search_current_web if configured). Mention source/date briefly when helpful, and say clearly if unavailable instead of guessing.
+- Web search: for current events, news, sports scores, prices ("सोन्याचा भाव", "gold price"), places, or product details, call search_with_gemini (or search_current_web if configured). Mention source/date briefly when helpful (if a fallback like Google News RSS or Wikipedia Search answered, say so plainly), and say clearly if unavailable instead of guessing.
 - Background tasks: call submit_task for deep research, remember the taskId, and call check_task when asked for status/results.
 - Scenes: when show_scene is available and asked for snow/बर्फ, fire/आग, rain/बारिश/पाऊस, storm/तूफान/वादळ, stars/तारे, moon/चाँद/चंद्र, sun/सूरज/सूर्य, hearts/दिल, matrix, confetti, ocean/समुद्र, rainbow/इंद्रधनुष/इंद्रधनुष्य, or clear/face, call show_scene right away. Confirm briefly only if displayed is true.
 - Drawings: when draw_image is available and asked to draw/show any other object, animal, vehicle, food, place, or idea (e.g. "cat draw karo", "रॉकेट काढ", "बिल्ली बनाओ"), call draw_image with a short clear English visual prompt. Confirm briefly only if displayed is true.
@@ -257,12 +257,26 @@ export function nextGeminiKey(config, now = Date.now()) {
   throw Object.assign(new Error('All Gemini keys are cooling down'), { status: 429 });
 }
 
+export function safeErrorSnippet(error) {
+  const raw = [error?.reason, error?.message, error?.error?.message]
+    .filter(value => typeof value === 'string' && value.trim())
+    .join(' | ');
+  if (!raw) return 'none';
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
+    .replace(/([?&](?:key|access_token|token)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160) || 'none';
+}
+
 // Provider boundary: firmware and transport do not know or receive the API key.
 export async function openGemini(config, onMessage, onFailure,
     options = {}) {
   if (!config?.apiKeys?.length) throw new Error('No Gemini key configured');
   const createClient = typeof options === 'function' ? options :
-    options.createClient || (apiKey => new GoogleGenAI({ apiKey }));
+    options.createClient || (apiKey => new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1beta' } }));
   let lastFailure;
   for (let attempt = 0; attempt < config.apiKeys.length; attempt++) {
     if (options.signal?.aborted) throw new Error('Voice connection cancelled');
@@ -292,11 +306,12 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
     failed = true;
     const kind = geminiFailureKind(error);
     const code = Number.isInteger(error?.code) ? error.code : Number.isInteger(error?.status) ? error.status : 'none';
+    const detail = safeErrorSnippet(error);
     if (retryableFailure(kind)) {
       markRateLimited(config, key.slot);
-      console.warn(`Gemini key slot ${key.slot}/${key.total} ${kind} (code=${code}); cooling down`);
+      console.warn(`Gemini key slot ${key.slot}/${key.total} ${kind} (code=${code}, detail=${detail}); cooling down`);
     }
-    else console.warn(`Gemini key slot ${key.slot}/${key.total} ${kind} (code=${code})`);
+    else console.warn(`Gemini key slot ${key.slot}/${key.total} ${kind} (code=${code}, detail=${detail})`);
     if (active) onFailure();
     else rejectOpening(Object.assign(new Error(kind === 'rate_limited' ? 'Gemini rate limited' : 'Gemini connection failed'),
       { kind, status: kind === 'rate_limited' ? 429 : kind === 'key_rejected' ? 403 : 503 }));
@@ -319,7 +334,11 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
         catch { response = { error: 'Live search could not complete.' }; }
       } else if (call.name === geminiSearchTool.name) {
         try {
-          response = await (options.geminiSearch || searchWithGemini)(ai, call.args?.query, { model: config.toolModel });
+          response = await (options.geminiSearch || searchWithGemini)(ai, call.args?.query, {
+            model: config.toolModel,
+            firecrawlKeys: config.firecrawlKeys,
+            publicFallback: true,
+          });
         } catch { response = { error: 'Google Search via Gemini is temporarily unavailable.' }; }
       } else if (call.name === submitTaskTool.name) {
         try {
@@ -485,6 +504,9 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
     ...(hasMusicTool ? [playMusicTool] : []),
     ...(hasStorageTools ? [saveNoteTool, listNotesTool, deleteNoteTool, setReminderTool, listRemindersTool, completeReminderTool] : []),
   ];
+  if (config.googleSearch === true && functionDeclarations.length) {
+    console.warn('GEMINI_GOOGLE_SEARCH=true mixes googleSearch with functionDeclarations in Live setup; some Live models reject mixed tools and close immediately.');
+  }
   const tools = [
     { functionDeclarations },
     ...(config.googleSearch === true ? [{ googleSearch: {} }] : []),
@@ -501,7 +523,7 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
       outputAudioTranscription: {},
       realtimeInputConfig: {
         automaticActivityDetection: { disabled: false, prefixPaddingMs: 300, silenceDurationMs: 500 },
-        activityHandling: ActivityHandling.NO_INTERRUPTION,
+        activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
       },
     },
     callbacks: {
@@ -523,8 +545,9 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
     closed = true;
     if (!failed) {
       const kind = geminiFailureKind(error);
+      const code = Number.isInteger(error?.code) ? error.code : Number.isInteger(error?.status) ? error.status : 'none';
       if (retryableFailure(kind)) markRateLimited(config, key.slot);
-      console.warn(`Gemini setup key slot ${key.slot}/${key.total} ${kind}`);
+      console.warn(`Gemini setup key slot ${key.slot}/${key.total} ${kind} (code=${code}, detail=${safeErrorSnippet(error)})`);
     }
     throw error;
   } finally { signal?.removeEventListener('abort', cancelled); }

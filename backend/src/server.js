@@ -181,7 +181,22 @@ export function createBackend(config, providerFactory = openGemini, options = {}
             const memory = store && runtime.historyEnabled && typeof store.recentTurns === 'function' ?
               await Promise.race([store.recentTurns(identity.id).catch(() => []), sleep(1200).then(() => [])]) : [];
             const provider = await providerFactory(runtime,
-              content => { try { bridge.enqueue(content); journal?.observe(content); } catch { ws.close(1009, 'Reply exceeds bounds'); } },
+              content => {
+                if (closed || !bridge || bridge.closed || ws.readyState !== 1) return false;
+                try {
+                  if (bridge.enqueue(content) === false) return false;
+                  journal?.observe(content);
+                  return true;
+                } catch (error) {
+                  if (error?.message === 'Voice backpressure limit') {
+                    console.warn('Voice reply chunk rejected due to backpressure');
+                    return false;
+                  }
+                  console.warn('Voice provider payload rejected');
+                  ws.close(1009, 'Reply exceeds bounds');
+                  return false;
+                }
+              },
               () => ws.close(1011, 'Voice provider unavailable'),
               { signal: providerAbort.signal, memory, timezone: hello.timezone, store, deviceId: identity.id,
                 onEmotion: emotion => bridge.sendJson({ type: 'llm', emotion }) });

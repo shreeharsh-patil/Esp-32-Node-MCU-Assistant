@@ -14,6 +14,8 @@ const MAX_PCM_CHUNK = 65536;
 const MAX_PENDING_BYTES = 1048576;
 const MAX_PENDING_EVENTS = 1024;
 const TEXT_LIMIT = 400;
+const SPEAKING_TIMEOUT_MS = 12000;
+const NO_AUDIO_TIMEOUT_MS = 8000;
 
 export function validHello(message) {
   const audio = message?.audio_params;
@@ -28,6 +30,9 @@ export class VoiceBridge {
     this.ws = ws;
     this.now = timing.now || Date.now;
     this.sleep = timing.sleep || sleep;
+    this.usesDefaultSleep = !timing.sleep;
+    this.speakingTimeoutMs = timing.speakingTimeoutMs ?? SPEAKING_TIMEOUT_MS;
+    this.noAudioTimeoutMs = timing.noAudioTimeoutMs ?? Math.min(this.speakingTimeoutMs, NO_AUDIO_TIMEOUT_MS);
     this.decoder = new OpusScript(16000, 1, OpusScript.Application.VOIP);
     this.encoder = new OpusScript(24000, 1, OpusScript.Application.VOIP);
     this.encoder.setBitrate(24000);
@@ -35,6 +40,7 @@ export class VoiceBridge {
     this.pendingBytes = 0;
     this.pcm = Buffer.alloc(0);
     this.listening = false;
+    this.pendingListenStart = false;
     this.speaking = false;
     this.playbackDrainUntil = 0;
     this.closed = false;
@@ -42,6 +48,11 @@ export class VoiceBridge {
     this.nextAudioAt = 0;
     this.replyPrimed = false;
     this.replyFrames = 0;
+    this.replyGeneration = 0;
+    this.lastReplyActivityAt = 0;
+    this.speakingWatchdog = null;
+    this.cancelSleep = null;
+    this.sleepAbort = null;
     this.firstProviderAudioAt = null;
     this.lastProviderAudioAt = null;
     this.maxProviderGapMs = 0;
@@ -50,6 +61,106 @@ export class VoiceBridge {
     this.inputRefillAt = this.now();
     this.inputTokens = 50;
     this.worker = this.run();
+  }
+
+  interruptSleep() {
+    this.sleepAbort?.abort();
+    this.sleepAbort = null;
+    const cancel = this.cancelSleep;
+    this.cancelSleep = null;
+    cancel?.();
+  }
+
+  async delay(ms, generation) {
+    if (ms <= 0 || this.closed || generation !== this.replyGeneration) return;
+    if (this.usesDefaultSleep) {
+      const controller = new AbortController();
+      this.sleepAbort = controller;
+      try {
+        await sleep(ms, undefined, { signal: controller.signal });
+      } catch (error) {
+        if (error?.name !== 'AbortError') throw error;
+      } finally {
+        if (this.sleepAbort === controller) this.sleepAbort = null;
+      }
+      return;
+    }
+    let cancel;
+    const cancelled = new Promise(resolve => { cancel = resolve; });
+    this.cancelSleep = cancel;
+    try {
+      await Promise.race([Promise.resolve(this.sleep(ms)), cancelled]);
+    } finally {
+      if (this.cancelSleep === cancel) this.cancelSleep = null;
+    }
+  }
+
+  clearSpeakingWatchdog() {
+    if (this.speakingWatchdog) {
+      clearTimeout(this.speakingWatchdog);
+      this.speakingWatchdog = null;
+    }
+  }
+
+  scheduleSpeakingWatchdog() {
+    this.clearSpeakingWatchdog();
+    if (this.closed || !this.speaking) return;
+    const limit = this.replyFrames > 0 ? this.speakingTimeoutMs : this.noAudioTimeoutMs;
+    const elapsed = Math.max(0, this.now() - this.lastReplyActivityAt);
+    const remaining = Math.max(10, limit - elapsed);
+    this.speakingWatchdog = setTimeout(() => {
+      this.speakingWatchdog = null;
+      if (this.closed || !this.speaking) return;
+      if (this.queue.length || this.pcm.length) {
+        this.lastReplyActivityAt = this.now();
+        this.scheduleSpeakingWatchdog();
+        return;
+      }
+      if (this.now() - this.lastReplyActivityAt < limit) {
+        this.scheduleSpeakingWatchdog();
+        return;
+      }
+      console.warn('Voice reply stalled without turnComplete; releasing speaking state');
+      this.cancelReply({ sendStop: true, reason: 'watchdog' });
+    }, remaining);
+    this.speakingWatchdog.unref?.();
+  }
+
+  cancelReply({ sendStop = false, reason = 'interrupted' } = {}) {
+    const wasSpeaking = this.speaking;
+    this.replyGeneration++;
+    this.interruptSleep();
+    this.clearSpeakingWatchdog();
+    // Drop stale queued output/audio/complete events while preserving any newer
+    // user input transcription already queued behind them.
+    if (this.queue.length) {
+      const kept = [];
+      let bytes = 0;
+      for (const event of this.queue) {
+        if (event.kind === 'input') {
+          kept.push(event);
+          bytes += event.bytes;
+        }
+      }
+      this.queue = kept;
+      this.pendingBytes = bytes;
+    }
+    this.pcm = Buffer.alloc(0);
+    this.replyFrames = 0;
+    this.replyPrimed = false;
+    this.firstProviderAudioAt = null;
+    this.lastProviderAudioAt = null;
+    this.maxProviderGapMs = 0;
+    this.startupMs = 0;
+    this.lastReplyActivityAt = 0;
+    this.playbackDrainUntil = 0;
+    this.speaking = false;
+    if (wasSpeaking && sendStop) this.sendJson({ type: 'tts', state: 'stop' });
+    if (reason !== 'abort' && this.pendingListenStart) {
+      this.listening = true;
+      this.pendingListenStart = false;
+    }
+    this.wake?.();
   }
 
   sendJson(value) {
@@ -80,25 +191,36 @@ export class VoiceBridge {
   handleControl(message) {
     if (this.closed) return;
     if (message?.type === 'listen') {
-      if (message.state === 'start' && !this.speaking) this.listening = true;
-      else if (message.state === 'stop') {
+      if (message.state === 'start') {
+        if (this.speaking) this.pendingListenStart = true;
+        else {
+          this.pendingListenStart = false;
+          this.listening = true;
+        }
+      } else if (message.state === 'stop') {
+        this.pendingListenStart = false;
         this.listening = false;
         this.provider?.finishInput();
       }
     } else if (message?.type === 'abort') {
-      // Half-duplex device: cancellation renews the session rather than sending
-      // unsupported provider activity messages while automatic VAD is enabled.
-      this.ws.close(1000, 'Conversation cancelled');
+      // Stop playback without tearing down the WebSocket so instant barge-in
+      // avoids a multi-second reconnect blackout.
+      const wasActive = this.listening || this.speaking;
+      this.pendingListenStart = false;
+      this.listening = false;
+      this.cancelReply({ sendStop: true, reason: 'abort' });
+      if (wasActive) this.provider?.finishInput();
     }
   }
 
   enqueue(content) {
-    if (!content || this.closed) return;
-    const events = [];
+    if (!content || this.closed || this.ws.readyState !== 1) return false;
+    const inputEvents = [];
+    const replyEvents = [];
     for (const [kind, transcription] of [['input', content.inputTranscription], ['output', content.outputTranscription]]) {
       if (!transcription?.text) continue;
       if (typeof transcription.text !== 'string' || transcription.text.length > 4096) throw new Error('Invalid provider text');
-      events.push({ kind, text: transcription.text });
+      (kind === 'input' ? inputEvents : replyEvents).push({ kind, text: transcription.text });
     }
     for (const part of content.modelTurn?.parts || []) {
       if (!part.inlineData?.data) continue;
@@ -108,19 +230,37 @@ export class VoiceBridge {
       if (part.inlineData.data.length > Math.ceil(MAX_PCM_CHUNK / 3) * 4) throw new Error('Provider audio too large');
       const pcm = Buffer.from(part.inlineData.data, 'base64');
       if (!pcm.length || pcm.length > MAX_PCM_CHUNK || pcm.length % 2) throw new Error('Invalid provider PCM');
-      events.push({ kind: 'audio', pcm, receivedAt: this.now() });
+      replyEvents.push({ kind: 'audio', pcm, receivedAt: this.now() });
     }
-    if (content.interrupted) events.push({ kind: 'interrupted' });
-    if (content.turnComplete) events.push({ kind: 'complete' });
-    for (const event of events) {
-      const bytes = event.pcm?.length || Buffer.byteLength(event.text || '');
-      if (this.queue.length >= MAX_PENDING_EVENTS || this.pendingBytes + bytes > MAX_PENDING_BYTES) {
+    if (content.interrupted) {
+      // Cancel immediately before draining queued stale audio, and release the
+      // queue so interruption cannot fail with backpressure.
+      this.cancelReply({ sendStop: true, reason: 'interrupted' });
+      const addedBytes = inputEvents.reduce((sum, event) => sum + Buffer.byteLength(event.text || ''), 0);
+      if (this.queue.length + inputEvents.length > MAX_PENDING_EVENTS || this.pendingBytes + addedBytes > MAX_PENDING_BYTES) {
         throw new Error('Voice backpressure limit');
       }
+      for (const event of inputEvents) {
+        const bytes = Buffer.byteLength(event.text || '');
+        this.pendingBytes += bytes;
+        this.queue.push({ ...event, bytes });
+      }
+      this.wake?.();
+      return true;
+    }
+    const events = [...inputEvents, ...replyEvents];
+    if (content.turnComplete) events.push({ kind: 'complete' });
+    const addedBytes = events.reduce((sum, event) => sum + (event.pcm?.length || Buffer.byteLength(event.text || '')), 0);
+    if (this.queue.length + events.length > MAX_PENDING_EVENTS || this.pendingBytes + addedBytes > MAX_PENDING_BYTES) {
+      throw new Error('Voice backpressure limit');
+    }
+    for (const event of events) {
+      const bytes = event.pcm?.length || Buffer.byteLength(event.text || '');
       this.pendingBytes += bytes;
       this.queue.push({ ...event, bytes });
     }
     this.wake?.();
+    return true;
   }
 
   startReply() {
@@ -132,18 +272,20 @@ export class VoiceBridge {
     this.replyFrames = 0;
     this.firstProviderAudioAt = this.lastProviderAudioAt = null;
     this.maxProviderGapMs = this.startupMs = 0;
+    this.lastReplyActivityAt = this.now();
     this.provider?.finishInput();
     this.sendJson({ type: 'tts', state: 'start' });
+    this.scheduleSpeakingWatchdog();
   }
 
-  async primeReply() {
+  async primeReply(generation = this.replyGeneration) {
     if (this.replyPrimed) return;
     this.replyPrimed = true;
     const deadline = this.now() + STARTUP_WAIT_MS;
     // Accumulate compressed playback headroom before starting a slow trickle.
     // A ready burst or a completed short reply starts immediately. Never wait
     // for the entire reply, and cancellation still releases the worker.
-    while (!this.closed && this.now() < deadline) {
+    while (!this.closed && generation === this.replyGeneration && this.now() < deadline) {
       let bytes = this.pcm.length;
       let complete = false;
       for (const event of this.queue) {
@@ -151,12 +293,12 @@ export class VoiceBridge {
         if (event.kind === 'audio') bytes += event.pcm.length;
       }
       if (complete || bytes >= FRAME_BYTES * (PLAYBACK_LEAD_MS / FRAME_MS)) break;
-      await this.sleep(Math.min(10, deadline - this.now()));
+      await this.delay(Math.min(10, deadline - this.now()), generation);
     }
   }
 
-  async sendFrame(pcm) {
-    if (this.closed) return;
+  async sendFrame(pcm, generation = this.replyGeneration) {
+    if (this.closed || generation !== this.replyGeneration) return;
     // An exactly real-time sender leaves no audio ready when a Wi-Fi packet is
     // late. Start each burst up to six frames ahead, then pace the stream.
     // Clamp the lead after provider pauses so a large reply cannot flood the
@@ -164,14 +306,16 @@ export class VoiceBridge {
     const now = this.now();
     this.nextAudioAt = Math.max(this.nextAudioAt, now - PLAYBACK_LEAD_MS);
     const wait = this.nextAudioAt - now;
-    if (wait > 0) await this.sleep(wait);
-    if (this.closed) return;
+    if (wait > 0) await this.delay(wait, generation);
+    if (this.closed || generation !== this.replyGeneration) return;
     if (this.ws.bufferedAmount > 65536) throw new Error('Device output backpressure');
     this.ws.send(this.encoder.encode(pcm, FRAME_SAMPLES));
     if (this.replyFrames++ === 0 && this.firstProviderAudioAt !== null) {
       this.startupMs = Math.max(0, this.now() - this.firstProviderAudioAt);
     }
     this.nextAudioAt += FRAME_MS;
+    this.lastReplyActivityAt = this.now();
+    this.scheduleSpeakingWatchdog();
   }
 
   async run() {
@@ -183,45 +327,58 @@ export class VoiceBridge {
         const event = this.queue.shift();
         if (!event) continue;
         this.pendingBytes -= event.bytes;
+        const generation = this.replyGeneration;
         if (event.kind === 'input') {
           this.inputTranscript = Array.from(this.inputTranscript + event.text).slice(0, TEXT_LIMIT).join('');
           this.sendJson({ type: 'stt', text: this.inputTranscript });
         } else if (event.kind === 'output') {
           this.startReply();
+          this.lastReplyActivityAt = this.now();
+          this.scheduleSpeakingWatchdog();
           this.sendJson({ type: 'tts', state: 'sentence_start', text: Array.from(event.text).slice(0, TEXT_LIMIT).join('') });
         } else if (event.kind === 'audio') {
           this.startReply();
+          this.lastReplyActivityAt = this.now();
+          this.scheduleSpeakingWatchdog();
           this.firstProviderAudioAt ??= event.receivedAt;
           if (this.lastProviderAudioAt !== null) this.maxProviderGapMs = Math.max(
             this.maxProviderGapMs, event.receivedAt - this.lastProviderAudioAt);
           this.lastProviderAudioAt = event.receivedAt;
           this.pcm = Buffer.concat([this.pcm, event.pcm]);
-          await this.primeReply();
-          while (this.pcm.length >= FRAME_BYTES && !this.closed) {
+          await this.primeReply(generation);
+          while (this.pcm.length >= FRAME_BYTES && !this.closed && generation === this.replyGeneration) {
             const frame = this.pcm.subarray(0, FRAME_BYTES);
             this.pcm = this.pcm.subarray(FRAME_BYTES);
-            await this.sendFrame(frame);
+            await this.sendFrame(frame, generation);
           }
           // Do not retain a view into a large provider buffer between chunks.
-          this.pcm = Buffer.from(this.pcm);
+          if (generation === this.replyGeneration) this.pcm = Buffer.from(this.pcm);
         } else if (event.kind === 'complete') {
           this.inputTranscript = '';
           if (this.pcm.length) {
             const padded = Buffer.alloc(FRAME_BYTES);
             this.pcm.copy(padded);
             this.pcm = Buffer.alloc(0);
-            await this.sendFrame(padded);
+            await this.sendFrame(padded, generation);
           }
-          if (this.speaking) this.sendJson({ type: 'tts', state: 'stop' });
+          if (this.closed || generation !== this.replyGeneration) continue;
+          this.clearSpeakingWatchdog();
+          const wasSpeaking = this.speaking;
+          if (wasSpeaking) {
+            this.sendJson({ type: 'tts', state: 'stop' });
+            this.playbackDrainUntil = this.now() + 1000;
+          }
           if (this.replyFrames) console.info('Voice reply timing', {
             frames: this.replyFrames, startupMs: this.startupMs, maxProviderGapMs: this.maxProviderGapMs,
           });
           this.replyFrames = 0;
+          this.lastReplyActivityAt = 0;
           this.speaking = false;
-          this.playbackDrainUntil = Date.now() + 1000;
+          if (this.pendingListenStart) {
+            this.listening = true;
+            this.pendingListenStart = false;
+          }
           // Firmware sends listen/start after its playback queue drains.
-        } else if (event.kind === 'interrupted') {
-          this.ws.close(1000, 'Conversation interrupted');
         }
       }
     } catch {
@@ -232,6 +389,12 @@ export class VoiceBridge {
   destroy() {
     if (this.closed) return;
     this.closed = true;
+    this.pendingListenStart = false;
+    this.listening = false;
+    this.speaking = false;
+    this.replyGeneration++;
+    this.interruptSleep();
+    this.clearSpeakingWatchdog();
     this.wake?.();
     try { this.provider?.close(); } catch { /* Cleanup must still release both codecs. */ }
     this.queue.length = 0;

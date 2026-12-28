@@ -57,6 +57,7 @@ private:
     std::array<float, kChunk> voice_samples_{};
     float mic_dc_ = 0, speaker_previous_ = 0, speaker_filtered_ = 0;
     float speaker_gain_ = 2.0f;
+    uint32_t last_read_ms_ = 0;
     std::mutex output_mutex_;
     std::mutex input_mutex_;
     int WriteSamples(const int16_t* data, int samples, float output_gain, float voice_boost = 1.0f);

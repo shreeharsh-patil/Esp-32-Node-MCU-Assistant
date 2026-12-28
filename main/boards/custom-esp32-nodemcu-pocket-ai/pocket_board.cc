@@ -131,6 +131,7 @@ private:
     PocketWifi network_;
     pocket::HandsFreePolicy hands_free_policy_;
     std::atomic<bool> hands_free_enabled_{true};
+    bool was_speaking_ = false;
 #endif
     std::atomic<bool> pressed_{false};
     bool armed_ = false;
@@ -146,12 +147,14 @@ private:
     bool command_overflow_ = false;
 
     void StartTalk() {
+        if (test_until_ || pressed_)
+            return;
         if (display_)
             display_->ShowClock(false);
         auto& app = Application::GetInstance();
         const auto state = app.GetDeviceState();
         if (state != kDeviceStateIdle && state != kDeviceStateSpeaking &&
-            state != kDeviceStateWifiConfiguring)
+            state != kDeviceStateNotifying && state != kDeviceStateWifiConfiguring)
             return;
         if (!audio_.Ready()) {
             GetDisplay()->ShowNotification("I2S not ready");
@@ -161,6 +164,14 @@ private:
             display_->Thinking(false);
         pressed_ = true;
         start_time_ = esp_timer_get_time();
+        if (state == kDeviceStateSpeaking) {
+            // Flush queued reply audio immediately so buffered speech cannot
+            // bleed into the mic before HandleStartListeningEvent() aborts.
+            app.GetAudioService().ResetDecoder();
+        }
+#if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
+        hands_free_policy_.Reset(static_cast<uint64_t>(start_time_ / 1000));
+#endif
         app.StartListening();
     }
 
@@ -169,12 +180,18 @@ private:
             return;
         pressed_ = false;
         auto& app = Application::GetInstance();
-        const bool conversation = app.GetDeviceState() != kDeviceStateAudioTesting &&
-                                  app.GetDeviceState() != kDeviceStateWifiConfiguring;
-        app.StopListening();
-        if (conversation && display_) {
-            display_->Thinking(true);
-            display_->SetChatMessage("system", "Thinking...");
+        const auto state = app.GetDeviceState();
+        if (state == kDeviceStateListening || state == kDeviceStateAudioTesting ||
+            state == kDeviceStateNotifying)
+            app.StopListening();
+        if (state == kDeviceStateListening) {
+#if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
+            hands_free_policy_.Reset(static_cast<uint64_t>(esp_timer_get_time() / 1000));
+#endif
+            if (display_) {
+                display_->Thinking(true);
+                display_->SetChatMessage("system", "Thinking...");
+            }
         }
     }
 
@@ -183,6 +200,10 @@ private:
         auto& app = Application::GetInstance();
         const auto state = app.GetDeviceState();
         const bool enabled = hands_free_enabled_.load();
+        const bool speaking = state == kDeviceStateSpeaking || state == kDeviceStateNotifying;
+        if (was_speaking_ && !speaking && state == kDeviceStateIdle)
+            hands_free_policy_.RearmAfterReply(now_ms);
+        was_speaking_ = speaking;
         if (!enabled && !pressed_ && state == kDeviceStateListening)
             app.StopListening();
         const bool ready = state == kDeviceStateIdle && !pressed_ && !test_until_ &&
@@ -235,7 +256,9 @@ private:
             display_->PrintUiDiagnostics();
 #if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
         network_.Diagnostics();
-        ESP_LOGI(TAG, "HANDS_FREE enabled=%d; server VAD, microphone pauses during replies",
+        ESP_LOGI(TAG,
+                 "HANDS_FREE enabled=%d; server VAD, half-duplex (PTT/button barge-in interrupts "
+                 "replies)",
                  hands_free_enabled_.load());
 #endif
         ESP_LOGI(TAG, "STATE %s; physical tests require observed signals/sound; no synthetic PASS",
@@ -263,12 +286,21 @@ private:
             GetDisplay()->ShowNotification(enabled ? "Hands-free on" : "Hands-free paused");
         }
 #endif
-        else if (strcmp(command, "cancel") == 0)
+        else if (strcmp(command, "cancel") == 0) {
+            pressed_ = false;
+#if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
+            hands_free_policy_.Reset(static_cast<uint64_t>(esp_timer_get_time() / 1000));
+#endif
+            if (display_)
+                display_->Thinking(false);
+            app.GetAudioService().ResetDecoder();
             app.Schedule([&app]() {
                 app.AbortSpeaking(kAbortReasonNone);
                 app.StopListening();
+                if (app.GetDeviceState() == kDeviceStateSpeaking)
+                    app.SetDeviceState(kDeviceStateIdle);
             });
-        else if (strcmp(command, "diag") == 0 || strcmp(command, "info") == 0) {
+        } else if (strcmp(command, "diag") == 0 || strcmp(command, "info") == 0) {
             Diagnostics();
             char info[192];
             snprintf(info, sizeof(info),
@@ -341,8 +373,9 @@ private:
                      "MIC capture %s; PCM export needs host CRC; speech PENDING host listening",
                      audio_.DiagnosticRecord() ? "PASS" : "FAIL");
         } else if (strcmp(command, "testaudio") == 0) {
-            if (app.GetDeviceState() != kDeviceStateWifiConfiguring || test_until_ || pressed_) {
-                ESP_LOGW(TAG, "testaudio requires Wi-Fi setup mode; enter setup first");
+            if (app.GetDeviceState() != kDeviceStateWifiConfiguring || test_until_ || pressed_ ||
+                !app.GetAudioService().IsIdle()) {
+                ESP_LOGW(TAG, "testaudio requires idle Wi-Fi setup mode; enter setup first");
                 return;
             }
             test_rx_before_ = audio_.InputFrames();
@@ -463,7 +496,7 @@ private:
             if (pressed_ && now - start_time_ > 30000000)
                 StopTalk();
 #if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
-            PollHandsFree(now / 1000);
+            PollHandsFree(static_cast<uint64_t>(now / 1000));
 #endif
 #if CONFIG_POCKET_HARDWARE_DIAGNOSTICS
             if (now > next_heap) {

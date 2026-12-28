@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readConfig } from '../src/config.js';
-import { openGemini, instructionsWithMemory, geminiFailureKind } from '../src/gemini.js';
+import { openGemini, instructionsWithMemory, geminiFailureKind, safeErrorSnippet } from '../src/gemini.js';
+import { ActivityHandling } from '@google/genai';
 import { searchWithGemini, submitTask, checkTask, sanitizeDrawingSpec, generateDrawing } from '../src/interactions_agent.js';
+import { searchWeb } from '../src/search.js';
 
 test('config validates optional AGENT_BASE_URL and GEMINI_TOOL_MODEL', () => {
   const cfg = readConfig({
@@ -16,14 +18,16 @@ test('config validates optional AGENT_BASE_URL and GEMINI_TOOL_MODEL', () => {
   assert.equal(cfg.toolModel, 'gemini-helium');
   assert.equal(cfg.agent.baseUrl, 'https://agent.example.com');
   assert.equal(cfg.agent.bearerToken, 'tok');
-  assert.equal(readConfig({ GEMINI_API_KEYS: 'k1' }).toolModel, 'gemini-4-neon');
+  assert.equal(readConfig({ GEMINI_API_KEYS: 'k1' }).model, 'gemini-live-1');
+  assert.equal(readConfig({ GEMINI_API_KEYS: 'k1' }).toolModel, 'gemini-helium');
   assert.equal(readConfig({ GEMINI_API_KEYS: 'k1' }).agent, null);
   assert.throws(() => readConfig({ AGENT_BASE_URL: 'http://insecure.example.com' }), /HTTPS origin/);
   assert.throws(() => readConfig({ AGENT_BASE_URL: 'https://agent.example.com/v1' }), /HTTPS origin/);
   assert.throws(() => readConfig({ SESSION_SECONDS: '0' }), /30-270/);
   assert.throws(() => readConfig({ GEMINI_KEY_COOLDOWN_SECONDS: '0' }), /15-3600/);
   const defaults = readConfig({ GEMINI_API_KEYS: 'k1', GEMINI_TOOL_MODEL: '  ', GEMINI_DRAW_MODEL: '  ', GEMINI_VOICE: '  ', ASSISTANT_INSTRUCTIONS: '  ' });
-  assert.equal(defaults.toolModel, 'gemini-4-neon');
+  assert.equal(defaults.model, 'gemini-live-1');
+  assert.equal(defaults.toolModel, 'gemini-helium');
   assert.equal(defaults.drawModel, 'gemini-helium');
   assert.equal(defaults.voice, 'Kore');
   assert.match(defaults.instructions, /English.*Hindi.*Marathi.*Hinglish/);
@@ -75,6 +79,204 @@ test('searchWithGemini uses Interactions API with google_search and extracts HTT
     interactions: { create: async () => { throw Object.assign(new Error('429'), { status: 429 }); } },
   }, 'test');
   assert.match(limited.error, /rate limited/i);
+  assert.match(limited.error, /\[helium\/ix:429\]/);
+});
+
+test('searchWithGemini continues past model-scoped 403, stops on 401, and reports diagnostics with paid-tier hint', async () => {
+  const tried = [];
+  const forbiddenAi = {
+    interactions: {
+      create: async params => {
+        tried.push(`ix:${params.model}`);
+        throw Object.assign(new Error('Forbidden on tier'), { status: 403 });
+      },
+    },
+    models: {
+      generateContent: async params => {
+        tried.push(`gc:${params.model}`);
+        if (params.model === 'gemini-3.5-flash-lite') {
+          return { text: 'Recovered via 3.5 flash lite.' };
+        }
+        throw Object.assign(new Error('Forbidden on tier'), { status: 403 });
+      },
+    },
+  };
+  const recovered = await searchWithGemini(forbiddenAi, 'latest news', { model: 'gemini-4-neon', timeoutMs: 2000 });
+  assert.equal(recovered.model, 'gemini-3.5-flash-lite');
+  assert.match(recovered.answer, /Recovered/);
+  assert.deepEqual(tried, ['ix:gemini-4-neon', 'gc:gemini-4-neon', 'gc:gemini-helium', 'gc:gemini-3.5-flash-lite']);
+
+  const allForbidden = await searchWithGemini({
+    interactions: { create: async () => ({ status: 'failed', error: { code: 403, message: 'Grounding requires billing' } }) },
+    models: { generateContent: async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); } },
+  }, 'gold price', { timeoutMs: 2000 });
+  assert.match(allForbidden.error, /paid-tier/i);
+  assert.match(allForbidden.error, /helium\/ix:403/);
+  assert.match(allForbidden.error, /3\.1-flash-lite\/gc:403/);
+  assert.match(allForbidden.error, /4-neon\/gc:403/);
+
+  const gcCalls = [];
+  const invalidKey = await searchWithGemini({
+    interactions: { create: async () => { throw Object.assign(new Error('API_KEY_INVALID'), { status: 401 }); } },
+    models: { generateContent: async params => { gcCalls.push(params.model); return { text: 'should not run' }; } },
+  }, 'test', { timeoutMs: 2000 });
+  assert.equal(gcCalls.length, 0);
+  assert.match(invalidKey.error, /HTTP 401/);
+});
+
+test('searchWithGemini falls back to Firecrawl, Google News RSS, and Wikipedia safely when publicFallback is enabled', async () => {
+  const failingGemini = {
+    interactions: { create: async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); } },
+    models: { generateContent: async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); } },
+  };
+  const fcRes = await searchWithGemini(failingGemini, 'Pune traffic', {
+    firecrawlKeys: ['fc-test'],
+    publicFallback: true,
+    timeoutMs: 2000,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': '96' }),
+      text: async () => JSON.stringify({
+        data: { web: [{ title: 'Traffic Update', description: 'Clear roads today.', url: 'https://news.example/pune' }] },
+      }),
+    }),
+  });
+  assert.equal(fcRes.source, 'Firecrawl');
+  assert.match(fcRes.answer, /Traffic Update/);
+  assert.match(fcRes.diagnostics, /helium\/ix:403/);
+
+  const seenUrls = [];
+  const rssXml = `<?xml version="1.0"?><rss><channel>
+    <item>
+      <title><![CDATA[ISRO launches <b>new</b> satellite &amp; payload]]></title>
+      <link>https://news.google.com/rss/articles/abc123</link>
+      <pubDate>Mon, 28 Dec 2026 10:00:00 GMT</pubDate>
+      <source url="https://space.example">Space Wire</source>
+    </item>
+    <item>
+      <title>Bad link item</title>
+      <link>http://insecure.example/item</link>
+    </item>
+  </channel></rss>`;
+  const rssRes = await searchWithGemini(failingGemini, 'भारत बातमी', {
+    publicFallback: true,
+    timeoutMs: 2000,
+    fetch: async url => {
+      seenUrls.push(url);
+      return { ok: true, status: 200, headers: new Headers(), text: async () => rssXml };
+    },
+  });
+  assert.match(seenUrls[0], /news\.google\.com\/rss\/search/);
+  assert.match(seenUrls[0], /hl=hi/);
+  assert.equal(rssRes.source, 'Google News RSS');
+  assert.match(rssRes.note, /Fallback/i);
+  assert.equal(rssRes.results[0].title, 'ISRO launches new satellite & payload');
+  assert.equal(rssRes.results[0].source, 'Space Wire');
+  assert.equal(rssRes.results[1].url, undefined);
+  assert.equal(rssRes.sources.length, 1);
+
+  // Rejects XML containing <!ENTITY and falls through to Wikipedia Search.
+  const wikiUrls = [];
+  const wikiRes = await searchWithGemini(failingGemini, 'Mars rover', {
+    publicFallback: true,
+    timeoutMs: 2000,
+    fetch: async url => {
+      wikiUrls.push(url);
+      if (url.includes('news.google.com')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '<!DOCTYPE rss [<!ENTITY xxe "evil">]><rss><channel><item><title>&xxe;</title></item></channel></rss>',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({
+          query: { search: [{ title: 'Mars rover', snippet: '<span class="searchmatch">Perseverance</span> explores Mars.' }] },
+        }),
+      };
+    },
+  });
+  assert.equal(wikiUrls.length, 2);
+  assert.match(wikiUrls[1], /en\.wikipedia\.org\/w\/api\.php/);
+  assert.equal(wikiRes.source, 'Wikipedia Search');
+  assert.match(wikiRes.answer, /Perseverance explores Mars\./);
+  assert.doesNotMatch(wikiRes.answer, /<span/);
+  assert.equal(wikiRes.sources[0].url, 'https://en.wikipedia.org/wiki/Mars_rover');
+});
+
+test('searchWeb trims padded queries, bounds bodies, and rejects insecure or credentialed URLs', async () => {
+  const padded = `   ${'a'.repeat(235)}   `;
+  const res = await searchWeb(padded, ['fc-1'], {
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => JSON.stringify({
+        data: {
+          web: [
+            { title: 'Good', description: 'Valid', url: 'https://good.example/a' },
+            { title: 'Creds', description: 'Bad', url: 'https://user:pass@bad.example/b' },
+            { title: 'Http', description: 'Bad', url: 'http://bad.example/c' },
+          ],
+        },
+      }),
+    }),
+  });
+  assert.equal(res.source, 'Firecrawl');
+  assert.deepEqual(res.results.map(r => r.url), ['https://good.example/a']);
+
+  const oversized = await searchWeb('big response', ['fc-1'], {
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(200000) }),
+      text: async () => '{}',
+    }),
+  });
+  assert.ok(oversized.error);
+
+  const nullPayload = await searchWeb('null json', ['fc-1'], {
+    fetch: async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => 'null' }),
+  });
+  assert.ok(nullPayload.error);
+});
+
+test('Live config enables START_OF_ACTIVITY_INTERRUPTS, passes publicFallback to search_with_gemini, and redacts error logs', async () => {
+  let receivedOpts;
+  let callbacks;
+  let searchOpts;
+  const responses = [];
+  const cfg = readConfig({ GEMINI_API_KEYS: 'k1', FIRECRAWL_API_KEYS: 'fc-1' });
+  const provider = await openGemini(cfg, () => {}, () => {}, {
+    geminiSearch: async (_ai, query, opts) => {
+      searchOpts = opts;
+      return { source: 'Google News RSS', answer: `Headlines for ${query}` };
+    },
+    createClient: () => ({ live: { connect: async options => {
+      receivedOpts = options;
+      callbacks = options.callbacks;
+      return { sendToolResponse: value => responses.push(value), sendRealtimeInput() {}, close() {} };
+    } } }),
+  });
+  assert.equal(receivedOpts.model, 'gemini-live-1');
+  assert.equal(receivedOpts.config.realtimeInputConfig.activityHandling, ActivityHandling.START_OF_ACTIVITY_INTERRUPTS);
+  callbacks.onmessage({ toolCall: { functionCalls: [{ id: 's1', name: 'search_with_gemini', args: { query: 'India news' } }] } });
+  for (let i = 0; i < 40 && !responses.length; i++) await new Promise(done => setTimeout(done, 10));
+  assert.equal(searchOpts.publicFallback, true);
+  assert.deepEqual(searchOpts.firecrawlKeys, ['fc-1']);
+  assert.equal(responses[0].functionResponses[0].response.source, 'Google News RSS');
+  provider.close();
+
+  const redacted = safeErrorSnippet({
+    message: 'Failed calling https://example.com?key=secret123&access_token=tok456 with AIzaSyDummyKeyValue1234567890123 and Bearer abcdef.123',
+  });
+  assert.doesNotMatch(redacted, /secret123|tok456|AIzaSy|abcdef\.123/);
+  assert.match(redacted, /\[redacted\]/);
 });
 
 test('submitTask and checkTask use Gemini Interactions background mode by default', async () => {
@@ -234,6 +436,20 @@ test('generateDrawing uses minimal thinking, generous token budget, and falls ba
   assert.match(failed.error, /HTTP 500/);
   assert.match(failed.error, /helium\/ix:500/);
   assert.match(failed.error, /3\.5-flash-lite\/gc:500/);
+
+  const ixFailed403 = await generateDrawing({
+    interactions: { create: async () => ({ status: 'failed', error: { status: 403, message: 'model blocked' } }) },
+    models: {
+      generateContent: async params => {
+        if (params.model === 'gemini-3.5-flash-lite') {
+          return { text: '0b1224|c,140,120,40,ffaa00' };
+        }
+        throw Object.assign(new Error('model blocked'), { status: 403 });
+      },
+    },
+  }, 'sun', { timeoutMs: 2000 });
+  assert.equal(ixFailed403.model, 'gemini-3.5-flash-lite');
+  assert.equal(ixFailed403.shapes, 1);
 });
 
 test('searchWithGemini falls back to generateContent with googleSearch grounding', async () => {

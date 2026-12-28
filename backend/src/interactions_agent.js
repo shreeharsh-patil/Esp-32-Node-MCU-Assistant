@@ -1,18 +1,22 @@
 import { randomUUID } from 'node:crypto';
+import { readBoundedText, searchWeb } from './search.js';
 
-const DEFAULT_TOOL_MODEL = 'gemini-4-neon';
+const DEFAULT_TOOL_MODEL = 'gemini-helium';
 const DEFAULT_DRAW_MODEL = 'gemini-helium';
-const SEARCH_FALLBACK_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite'];
+const SEARCH_FALLBACK_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-4-neon'];
 const DRAW_FALLBACK_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
-const SEARCH_PRIMARY_TIMEOUT_MS = 10000;
-const SEARCH_FALLBACK_TIMEOUT_MS = 8000;
+const SEARCH_PRIMARY_TIMEOUT_MS = 8000;
+const SEARCH_FALLBACK_TIMEOUT_MS = 6500;
+const PUBLIC_SEARCH_TIMEOUT_MS = 4500;
 const DRAW_PRIMARY_TIMEOUT_MS = 10000;
 const DRAW_FALLBACK_TIMEOUT_MS = 8000;
-const SEARCH_MAX_OUTPUT_TOKENS = 2048;
+const SEARCH_MAX_OUTPUT_TOKENS = 4096;
 const DRAW_MAX_OUTPUT_TOKENS = 2048;
-const TOTAL_FALLBACK_BUDGET_MS = 24000;
+const TOTAL_FALLBACK_BUDGET_MS = 22000;
 const AGENT_TIMEOUT_MS = 10000;
 const MAX_AGENT_BODY_BYTES = 65536;
+const MAX_RSS_BODY_BYTES = 131072;
+const MAX_WIKI_BODY_BYTES = 65536;
 const MAX_OUTPUT_CHARS = 1500;
 const MAX_ERROR_CHARS = 500;
 const MAX_DRAW_OPS = 48;
@@ -42,9 +46,23 @@ function sanitizeErrorText(raw) {
   return String(raw || '')
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
+    .replace(/([?&](?:key|access_token|token)=)[^&\s]+/gi, '$1[redacted]')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 180);
+}
+
+function isInvalidKeyError(meta) {
+  return meta?.status === 401 ||
+    /API_KEY_INVALID|(?:invalid|expired|revoked)[^.]{0,40}api.?key|api.?key[^.]{0,40}(?:invalid|expired|revoked)/i
+      .test(String(meta?.message || ''));
+}
+
+function interactionErrorMeta(interaction) {
+  if (!interaction || (interaction.status !== 'failed' && !interaction.error)) return null;
+  const err = interaction.error;
+  const rawMessage = err?.message || (typeof err === 'string' ? err : err ? JSON.stringify(err) : 'Interaction failed');
+  return errorMeta({ status: err?.status ?? err?.code, code: err?.code || 'FAILED', message: rawMessage });
 }
 
 function errorMeta(error) {
@@ -164,17 +182,7 @@ function agentHeaders(agent, extra = {}) {
 }
 
 async function readBoundedJson(response) {
-  const lengthHeader = response.headers?.get?.('content-length');
-  if (lengthHeader !== null && lengthHeader !== undefined) {
-    const declared = Number(lengthHeader);
-    if (!Number.isFinite(declared) || declared > MAX_AGENT_BODY_BYTES) {
-      throw new Error('Agent response too large');
-    }
-  }
-  const text = await response.text();
-  if (Buffer.byteLength(text) > MAX_AGENT_BODY_BYTES) {
-    throw new Error('Agent response too large');
-  }
+  const text = await readBoundedText(response, MAX_AGENT_BODY_BYTES);
   return JSON.parse(text);
 }
 
@@ -220,7 +228,187 @@ function supportsMinimalThinkingConfig(model) {
 }
 
 function supportsLowThinkingConfig(model) {
-  return /^gemini-(?:4-|helium)/.test(String(model || ''));
+  return /^gemini-(?:4-|helium|3\.5-flash-lite)/.test(String(model || ''));
+}
+
+const NAMED_XML_ENTITIES = Object.freeze({
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+});
+
+function decodeXmlEntities(raw) {
+  return String(raw || '').replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (full, entity) => {
+    if (entity[0] === '#') {
+      const code = entity[1] === 'x' || entity[1] === 'X'
+        ? Number.parseInt(entity.slice(2), 16)
+        : Number.parseInt(entity.slice(1), 10);
+      if (Number.isInteger(code) && code >= 0 && code <= 0x10ffff) {
+        try { return String.fromCodePoint(code); } catch { return ''; }
+      }
+      return '';
+    }
+    return NAMED_XML_ENTITIES[entity.toLowerCase()] ?? full;
+  });
+}
+
+function stripTagsAndNormalize(raw, maxLen = 200) {
+  let text = String(raw || '');
+  // Remove CDATA wrapper cleanly without regex backtracking.
+  const cdataStart = text.indexOf('<![CDATA[');
+  if (cdataStart !== -1) {
+    const cdataEnd = text.indexOf(']]>', cdataStart + 9);
+    if (cdataEnd !== -1) text = text.slice(cdataStart + 9, cdataEnd);
+  }
+  // Decode entities twice to catch escaped markup inside RSS titles/descriptions (e.g. &lt;b&gt;).
+  text = decodeXmlEntities(text);
+  text = text.replace(/<[^>]*>/g, ' ');
+  text = decodeXmlEntities(text);
+  text = text.replace(/<[^>]*>/g, ' ');
+  return text.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function extractXmlTag(block, tagName) {
+  const lower = block.toLowerCase();
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  let searchFrom = 0;
+  while (searchFrom < lower.length) {
+    const start = lower.indexOf(openToken, searchFrom);
+    if (start === -1) return '';
+    const after = lower[start + openToken.length];
+    if (after !== '>' && after !== ' ' && after !== '\t' && after !== '\r' && after !== '\n' && after !== '/') {
+      searchFrom = start + openToken.length;
+      continue;
+    }
+    const gt = block.indexOf('>', start + openToken.length);
+    if (gt === -1) return '';
+    if (block[gt - 1] === '/') return '';
+    const end = lower.indexOf(closeToken, gt + 1);
+    if (end === -1) return '';
+    return block.slice(gt + 1, end);
+  }
+  return '';
+}
+
+function parseGoogleNewsRss(xml, limit = 4) {
+  if (typeof xml !== 'string' || !xml.trim()) return [];
+  const lower = xml.toLowerCase();
+  if (lower.includes('<!entity')) return [];
+  const items = [];
+  let cursor = 0;
+  while (items.length < limit && cursor < lower.length) {
+    const start = lower.indexOf('<item', cursor);
+    if (start === -1) break;
+    const after = lower[start + 5];
+    if (after !== '>' && after !== ' ' && after !== '\t' && after !== '\r' && after !== '\n') {
+      cursor = start + 5;
+      continue;
+    }
+    const gt = xml.indexOf('>', start + 5);
+    if (gt === -1) break;
+    const end = lower.indexOf('</item>', gt + 1);
+    if (end === -1) break;
+    const block = xml.slice(gt + 1, end);
+    cursor = end + 7;
+    const title = stripTagsAndNormalize(extractXmlTag(block, 'title'), 160);
+    if (!title) continue;
+    const publisher = stripTagsAndNormalize(extractXmlTag(block, 'source'), 80);
+    const pubDate = stripTagsAndNormalize(extractXmlTag(block, 'pubdate'), 64);
+    const linkRaw = stripTagsAndNormalize(extractXmlTag(block, 'link'), 512);
+    const url = safeHttpsUrl(linkRaw);
+    items.push({
+      title,
+      ...(publisher ? { source: publisher } : {}),
+      ...(pubDate ? { publishedAt: pubDate } : {}),
+      ...(url ? { url } : {}),
+    });
+  }
+  return items;
+}
+
+function hasDevanagari(text) {
+  return /[\u0900-\u097F]/.test(text);
+}
+
+function hasLatinLetters(text) {
+  return /[A-Za-z]/.test(text);
+}
+
+async function searchGoogleNewsRss(query, options = {}) {
+  const fetcher = options.fetch || fetch;
+  const timeoutMs = Math.min(options.publicTimeoutMs || PUBLIC_SEARCH_TIMEOUT_MS, 6000);
+  const useHindi = hasDevanagari(query) && !hasLatinLetters(query);
+  const url = new URL('https://news.google.com/rss/search');
+  url.searchParams.set('q', query);
+  url.searchParams.set('hl', useHindi ? 'hi' : 'en-IN');
+  url.searchParams.set('gl', 'IN');
+  url.searchParams.set('ceid', useHindi ? 'IN:hi' : 'IN:en');
+  const response = await fetcher(url.toString(), {
+    method: 'GET',
+    headers: { Accept: 'application/rss+xml, application/xml, text/xml' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response?.ok) throw Object.assign(new Error(`RSS HTTP ${response?.status || 'error'}`), { status: response?.status });
+  const xml = await readBoundedText(response, MAX_RSS_BODY_BYTES);
+  const items = parseGoogleNewsRss(xml, 4);
+  if (!items.length) return null;
+  const lines = items.map(item => `${item.title}${item.publishedAt ? ` (${item.publishedAt})` : ''}`);
+  return {
+    source: 'Google News RSS',
+    searchedAt: new Date().toISOString(),
+    note: 'Fallback live headlines via Google News RSS (Gemini Google Search unavailable).',
+    answer: lines.join(' | ').slice(0, MAX_OUTPUT_CHARS),
+    sources: items.filter(item => item.url).map(item => ({ title: item.source || item.title.slice(0, 60), url: item.url })),
+    results: items,
+  };
+}
+
+async function searchWikipediaFallback(query, options = {}) {
+  const fetcher = options.fetch || fetch;
+  const timeoutMs = Math.min(options.publicTimeoutMs || PUBLIC_SEARCH_TIMEOUT_MS, 5000);
+  const useHindi = hasDevanagari(query) && !hasLatinLetters(query);
+  const baseHost = useHindi ? 'hi.wikipedia.org' : 'en.wikipedia.org';
+  const url = new URL(`https://${baseHost}/w/api.php`);
+  url.searchParams.set('action', 'query');
+  url.searchParams.set('list', 'search');
+  url.searchParams.set('srsearch', query);
+  url.searchParams.set('format', 'json');
+  url.searchParams.set('srlimit', '3');
+  url.searchParams.set('utf8', '1');
+  const response = await fetcher(url.toString(), {
+    method: 'GET',
+    headers: { Accept: 'application/json', 'User-Agent': 'ShreeharshAssistant/1.0' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response?.ok) throw Object.assign(new Error(`Wikipedia HTTP ${response?.status || 'error'}`), { status: response?.status });
+  const text = await readBoundedText(response, MAX_WIKI_BODY_BYTES);
+  const payload = JSON.parse(text);
+  const rawResults = Array.isArray(payload?.query?.search) ? payload.query.search : [];
+  const results = [];
+  for (const item of rawResults) {
+    const title = stripTagsAndNormalize(item?.title, 120);
+    const snippet = stripTagsAndNormalize(item?.snippet, 300);
+    if (!title) continue;
+    const articleUrl = `https://${baseHost}/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`;
+    results.push({ title, snippet, url: articleUrl });
+    if (results.length >= 3) break;
+  }
+  if (!results.length) return null;
+  const answer = results.map(item => `${item.title}: ${item.snippet}`.trim()).join(' | ').slice(0, MAX_OUTPUT_CHARS);
+  return {
+    source: 'Wikipedia Search',
+    searchedAt: new Date().toISOString(),
+    note: 'Fallback reference results via Wikipedia Search (Gemini Google Search unavailable).',
+    answer,
+    sources: results.map(item => ({ title: item.title, url: item.url })),
+    results,
+  };
 }
 
 export async function searchWithGemini(ai, query, options = {}) {
@@ -229,12 +417,16 @@ export async function searchWithGemini(ai, query, options = {}) {
   }
   const hasInteractions = typeof ai?.interactions?.create === 'function';
   const hasGenerateContent = typeof ai?.models?.generateContent === 'function';
-  if (!hasInteractions && !hasGenerateContent) {
+  const hasFirecrawl = Array.isArray(options.firecrawlKeys) && options.firecrawlKeys.length > 0;
+  const publicFallback = options.publicFallback === true;
+  if (!hasInteractions && !hasGenerateContent && !hasFirecrawl && !publicFallback) {
     return { error: 'Gemini Google Search is unavailable in this environment.' };
   }
   const clean = query.trim();
   const primaryModel = String(options.model || DEFAULT_TOOL_MODEL).trim() || DEFAULT_TOOL_MODEL;
   const startedAt = Date.now();
+  const attempts = [];
+  let sawForbidden = false;
   let lastMeta = { status: null, code: null, message: 'No response' };
 
   if (hasInteractions) {
@@ -247,33 +439,47 @@ export async function searchWithGemini(ai, query, options = {}) {
             input: clean,
             tools: [{ type: 'google_search' }],
             store: false,
-            generation_config: { thinking_level: 'low', max_output_tokens: SEARCH_MAX_OUTPUT_TOKENS },
+            generation_config: {
+              ...(supportsLowThinkingConfig(primaryModel) ? { thinking_level: 'low' } : {}),
+              max_output_tokens: SEARCH_MAX_OUTPUT_TOKENS,
+            },
             system_instruction: SEARCH_SYSTEM_INSTRUCTION,
           },
           { timeout_ms: timeoutMs, retries: NO_RETRY_OPTIONS },
         ),
         timeoutMs
       );
-      const answer = extractInteractionText(interaction).slice(0, MAX_OUTPUT_CHARS);
-      if (answer) {
-        logToolEvent('info', 'search_with_gemini', { api: 'interactions', model: primaryModel, ok: true, ms: Date.now() - startedAt });
-        return {
-          source: 'Gemini Google Search',
-          model: primaryModel,
-          searchedAt: new Date().toISOString(),
-          answer,
-          sources: extractSources(interaction),
-        };
+      const failedMeta = interactionErrorMeta(interaction);
+      if (failedMeta) {
+        lastMeta = failedMeta;
+        if (lastMeta.status === 403) sawForbidden = true;
+        attempts.push(attemptTag('interactions', primaryModel, lastMeta));
+        logToolEvent('warn', 'search_with_gemini', { api: 'interactions', model: primaryModel, ok: false, ...lastMeta, ms: Date.now() - startedAt });
+      } else {
+        const answer = extractInteractionText(interaction).slice(0, MAX_OUTPUT_CHARS);
+        if (answer) {
+          logToolEvent('info', 'search_with_gemini', { api: 'interactions', model: primaryModel, ok: true, ms: Date.now() - startedAt });
+          return {
+            source: 'Gemini Google Search',
+            model: primaryModel,
+            searchedAt: new Date().toISOString(),
+            answer,
+            sources: extractSources(interaction),
+          };
+        }
+        lastMeta = { status: null, code: 'EMPTY_OUTPUT', message: 'Interactions returned empty text' };
+        attempts.push(attemptTag('interactions', primaryModel, lastMeta));
+        logToolEvent('warn', 'search_with_gemini', { api: 'interactions', model: primaryModel, ok: false, ...lastMeta, ms: Date.now() - startedAt });
       }
-      lastMeta = { status: null, code: 'EMPTY_OUTPUT', message: 'Interactions returned empty text' };
-      logToolEvent('warn', 'search_with_gemini', { api: 'interactions', model: primaryModel, ok: false, ...lastMeta, ms: Date.now() - startedAt });
     } catch (error) {
       lastMeta = errorMeta(error);
+      if (lastMeta.status === 403) sawForbidden = true;
+      attempts.push(attemptTag('interactions', primaryModel, lastMeta));
       logToolEvent('warn', 'search_with_gemini', { api: 'interactions', model: primaryModel, ok: false, ...lastMeta, ms: Date.now() - startedAt });
     }
   }
 
-  if (hasGenerateContent) {
+  if (hasGenerateContent && !isInvalidKeyError(lastMeta)) {
     const candidates = uniqueModels(primaryModel, SEARCH_FALLBACK_MODELS);
     const timeoutMs = options.fallbackTimeoutMs || options.timeoutMs || SEARCH_FALLBACK_TIMEOUT_MS;
     for (const candidate of candidates) {
@@ -302,17 +508,75 @@ export async function searchWithGemini(ai, query, options = {}) {
             sources: extractGroundingSources(response),
           };
         }
-        lastMeta = { status: null, code: 'EMPTY_OUTPUT', message: 'generateContent returned empty text' };
-        logToolEvent('warn', 'search_with_gemini', { api: 'generateContent', model: candidate, ok: false, ...lastMeta, ms: Date.now() - startedAt });
+        const finishReason = response?.candidates?.[0]?.finishReason || response?.promptFeedback?.blockReason || null;
+        lastMeta = {
+          status: null,
+          code: finishReason && finishReason !== 'STOP' ? String(finishReason).slice(0, 32) : 'EMPTY_OUTPUT',
+          message: finishReason ? `generateContent empty (${finishReason})` : 'generateContent returned empty text',
+        };
+        attempts.push(attemptTag('generateContent', candidate, lastMeta));
+        logToolEvent('warn', 'search_with_gemini', { api: 'generateContent', model: candidate, ok: false, finishReason, ...lastMeta, ms: Date.now() - startedAt });
       } catch (error) {
         lastMeta = errorMeta(error);
+        if (lastMeta.status === 403) sawForbidden = true;
+        attempts.push(attemptTag('generateContent', candidate, lastMeta));
         logToolEvent('warn', 'search_with_gemini', { api: 'generateContent', model: candidate, ok: false, ...lastMeta, ms: Date.now() - startedAt });
-        if (lastMeta.status === 401 || lastMeta.status === 403) break;
+        if (isInvalidKeyError(lastMeta)) break;
       }
     }
   }
 
-  return { error: friendlyApiError('Google Search', lastMeta) };
+  if (hasFirecrawl) {
+    try {
+      const fc = await searchWeb(clean, options.firecrawlKeys, { fetch: options.fetch, budgetMs: 6000 });
+      if (!fc?.error && Array.isArray(fc?.results) && fc.results.length) {
+        logToolEvent('info', 'search_with_gemini', { api: 'firecrawl', ok: true, count: fc.results.length, ms: Date.now() - startedAt });
+        return {
+          source: 'Firecrawl',
+          searchedAt: fc.searchedAt,
+          answer: fc.results.map(item => `${item.title}: ${item.description}`.trim()).join(' | ').slice(0, MAX_OUTPUT_CHARS),
+          sources: fc.results.map(item => ({ title: item.title, url: item.url })),
+          results: fc.results,
+          ...(attempts.length ? { diagnostics: attempts.join(', ') } : {}),
+        };
+      }
+      attempts.push('firecrawl:EMPTY');
+    } catch (error) {
+      const meta = errorMeta(error);
+      attempts.push(`firecrawl:${meta.status || 'ERR'}`);
+    }
+  }
+
+  if (publicFallback) {
+    try {
+      const rss = await searchGoogleNewsRss(clean, options);
+      if (rss) {
+        logToolEvent('info', 'search_with_gemini', { api: 'google_news_rss', ok: true, count: rss.results.length, ms: Date.now() - startedAt });
+        return { ...rss, ...(attempts.length ? { diagnostics: attempts.join(', ') } : {}) };
+      }
+      attempts.push('rss:EMPTY');
+    } catch (error) {
+      const meta = errorMeta(error);
+      attempts.push(`rss:${meta.status || (/timed? ?out|abort/i.test(meta.message) ? 'TIMEOUT' : 'ERR')}`);
+      logToolEvent('warn', 'search_with_gemini', { api: 'google_news_rss', ok: false, ...meta, ms: Date.now() - startedAt });
+    }
+    try {
+      const wiki = await searchWikipediaFallback(clean, options);
+      if (wiki) {
+        logToolEvent('info', 'search_with_gemini', { api: 'wikipedia', ok: true, count: wiki.results.length, ms: Date.now() - startedAt });
+        return { ...wiki, ...(attempts.length ? { diagnostics: attempts.join(', ') } : {}) };
+      }
+      attempts.push('wiki:EMPTY');
+    } catch (error) {
+      const meta = errorMeta(error);
+      attempts.push(`wiki:${meta.status || (/timed? ?out|abort/i.test(meta.message) ? 'TIMEOUT' : 'ERR')}`);
+      logToolEvent('warn', 'search_with_gemini', { api: 'wikipedia', ok: false, ...meta, ms: Date.now() - startedAt });
+    }
+  }
+
+  const detail = attempts.length ? ` [${attempts.join(', ')}]` : '';
+  const tierHint = sawForbidden ? ' (Gemini Google Search grounding requires a paid-tier key or billing enabled.)' : '';
+  return { error: `${friendlyApiError('Google Search', lastMeta)}${tierHint}${detail}` };
 }
 
 export async function submitTask(input, options = {}) {
@@ -644,21 +908,28 @@ export async function generateDrawing(ai, prompt, options = {}) {
         ),
         timeoutMs
       );
-      const rawText = extractInteractionText(interaction);
-      const parsed = sanitizeDrawingSpec(rawText);
-      if (parsed) {
-        logToolEvent('info', 'draw_image', { api: 'interactions', model: primaryModel, ok: true, shapes: parsed.count, bytes: parsed.spec.length, ms: Date.now() - startedAt });
-        return {
-          source: 'Gemini Vector Art',
-          model: primaryModel,
-          prompt: cleanPrompt,
-          shapes: parsed.count,
-          spec: parsed.spec,
-        };
+      const failedMeta = interactionErrorMeta(interaction);
+      if (failedMeta) {
+        lastMeta = failedMeta;
+        attempts.push(attemptTag('interactions', primaryModel, lastMeta));
+        logToolEvent('warn', 'draw_image', { api: 'interactions', model: primaryModel, ok: false, ...lastMeta, ms: Date.now() - startedAt });
+      } else {
+        const rawText = extractInteractionText(interaction);
+        const parsed = sanitizeDrawingSpec(rawText);
+        if (parsed) {
+          logToolEvent('info', 'draw_image', { api: 'interactions', model: primaryModel, ok: true, shapes: parsed.count, bytes: parsed.spec.length, ms: Date.now() - startedAt });
+          return {
+            source: 'Gemini Vector Art',
+            model: primaryModel,
+            prompt: cleanPrompt,
+            shapes: parsed.count,
+            spec: parsed.spec,
+          };
+        }
+        lastMeta = { status: null, code: 'INVALID_SPEC', message: sanitizeErrorText(rawText || 'empty output') };
+        attempts.push(attemptTag('interactions', primaryModel, lastMeta));
+        logToolEvent('warn', 'draw_image', { api: 'interactions', model: primaryModel, ok: false, rawLen: rawText.length, ...lastMeta, ms: Date.now() - startedAt });
       }
-      lastMeta = { status: null, code: 'INVALID_SPEC', message: sanitizeErrorText(rawText || 'empty output') };
-      attempts.push(attemptTag('interactions', primaryModel, lastMeta));
-      logToolEvent('warn', 'draw_image', { api: 'interactions', model: primaryModel, ok: false, rawLen: rawText.length, ...lastMeta, ms: Date.now() - startedAt });
     } catch (error) {
       lastMeta = errorMeta(error);
       attempts.push(attemptTag('interactions', primaryModel, lastMeta));
@@ -666,7 +937,7 @@ export async function generateDrawing(ai, prompt, options = {}) {
     }
   }
 
-  if (hasGenerateContent) {
+  if (hasGenerateContent && !isInvalidKeyError(lastMeta)) {
     const candidates = uniqueModels(primaryModel, DRAW_FALLBACK_MODELS);
     const timeoutMs = options.fallbackTimeoutMs || options.timeoutMs || DRAW_FALLBACK_TIMEOUT_MS;
     for (const candidate of candidates) {
@@ -689,7 +960,7 @@ export async function generateDrawing(ai, prompt, options = {}) {
           }),
           callTimeout
         );
-        const finishReason = response?.candidates?.[0]?.finishReason || null;
+        const finishReason = response?.candidates?.[0]?.finishReason || response?.promptFeedback?.blockReason || null;
         const rawText = extractGenerateContentText(response);
         const parsed = sanitizeDrawingSpec(rawText);
         if (parsed) {
@@ -702,14 +973,14 @@ export async function generateDrawing(ai, prompt, options = {}) {
             spec: parsed.spec,
           };
         }
-        lastMeta = { status: null, code: finishReason === 'MAX_TOKENS' ? 'MAX_TOKENS' : 'INVALID_SPEC', message: sanitizeErrorText(rawText || 'empty output') };
+        lastMeta = { status: null, code: finishReason === 'MAX_TOKENS' ? 'MAX_TOKENS' : 'INVALID_SPEC', message: sanitizeErrorText(rawText || finishReason || 'empty output') };
         attempts.push(attemptTag('generateContent', candidate, lastMeta));
         logToolEvent('warn', 'draw_image', { api: 'generateContent', model: candidate, ok: false, finishReason, rawLen: rawText.length, ...lastMeta, ms: Date.now() - startedAt });
       } catch (error) {
         lastMeta = errorMeta(error);
         attempts.push(attemptTag('generateContent', candidate, lastMeta));
         logToolEvent('warn', 'draw_image', { api: 'generateContent', model: candidate, ok: false, ...lastMeta, ms: Date.now() - startedAt });
-        if (lastMeta.status === 401 || lastMeta.status === 403) break;
+        if (isInvalidKeyError(lastMeta)) break;
       }
     }
   }

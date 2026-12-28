@@ -96,8 +96,10 @@ void PocketAudioCodec::EnableInput(bool enable) {
     if (enable && !capture_.load())
         fresh_capture_.store(true);
     capture_.store(enable && ready_);
-    if (!enable)
+    if (!enable) {
         rms_.store(0);
+        last_read_ms_ = 0;
+    }
     AudioCodec::EnableInput(enable && ready_);
 }
 
@@ -134,7 +136,13 @@ int PocketAudioCodec::ReadCaptured(int16_t* dest, int samples) {
         return 0;
     if (samples <= 0)
         return 0;
-    if (fresh_capture_.exchange(false)) {
+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    // AudioService keeps input enabled for 15s during replies; a short reply
+    // may not trigger on_recv_q_ovf. Flush the 64ms DMA ring after any >80ms gap
+    // so residual speaker audio is never fed into a new listening turn.
+    const bool stale_rx =
+        !diagnostic_capture_.load() && last_read_ms_ != 0 && (now_ms - last_read_ms_ > 80U);
+    if (fresh_capture_.exchange(false) || stale_rx) {
         size_t discarded = 0;
         for (int i = 0; i < kDmaDescriptors; ++i)
             i2s_channel_read(rx_handle_, rx_words_.data(), sizeof(rx_words_), &discarded, 0);
@@ -164,9 +172,11 @@ int PocketAudioCodec::ReadCaptured(int16_t* dest, int samples) {
     }
     if (done != samples)
         return 0;
-    rms_.store(static_cast<uint32_t>(std::sqrt(static_cast<double>(squares) / samples)));
+    rms_.store(static_cast<uint32_t>(
+        std::sqrt(static_cast<float>(squares) / static_cast<float>(samples))));
     peak_.store(peak);
     input_frames_.fetch_add(done);
+    last_read_ms_ = static_cast<uint32_t>(esp_timer_get_time() / 1000);
     return done;
 }
 
@@ -236,9 +246,10 @@ int PocketAudioCodec::WriteSamples(const int16_t* data, int samples, float outpu
             playback_rms_.store(0);
             break;
         }
-        playback_rms_.store(
-            static_cast<uint32_t>(std::sqrt(static_cast<double>(squares) / frames)));
-        tx_rms_.store(static_cast<uint32_t>(std::sqrt(static_cast<double>(tx_squares) / frames)));
+        playback_rms_.store(static_cast<uint32_t>(
+            std::sqrt(static_cast<float>(squares) / static_cast<float>(frames))));
+        tx_rms_.store(static_cast<uint32_t>(
+            std::sqrt(static_cast<float>(tx_squares) / static_cast<float>(frames))));
         tx_peak_.store(tx_peak);
         playback_at_ms_.store(static_cast<uint32_t>(esp_timer_get_time() / 1000));
         done += frames;
@@ -399,11 +410,13 @@ bool PocketAudioCodec::DiagnosticRecord() {
         vTaskDelay(pdMS_TO_TICKS(100));
         ok = uart_set_baudrate(UART_NUM_0, 115200) == ESP_OK && ok;
     }
-    ESP_LOGI(
-        TAG, "MIC total_frames=%d rms=%lu peak=%lu clipped_pct=%.2f overruns=%lu rx_errors=%lu",
-        captured,
-        captured ? static_cast<uint32_t>(std::sqrt(static_cast<double>(squares) / captured)) : 0,
-        peak, captured ? 100.0 * (MicClipped() - before_clips) / captured : 0,
-        Overruns() - before_overruns, RxErrors() - before_errors);
+    ESP_LOGI(TAG,
+             "MIC total_frames=%d rms=%lu peak=%lu clipped_pct=%.2f overruns=%lu rx_errors=%lu",
+             captured,
+             captured ? static_cast<uint32_t>(
+                            std::sqrt(static_cast<float>(squares) / static_cast<float>(captured)))
+                      : 0,
+             peak, captured ? 100.0 * (MicClipped() - before_clips) / captured : 0,
+             Overruns() - before_overruns, RxErrors() - before_errors);
     return ok && RxErrors() == before_errors && Overruns() == before_overruns;
 }
