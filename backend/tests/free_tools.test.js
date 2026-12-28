@@ -188,8 +188,8 @@ test('Gemini Live declares free tools and hides storage tools when no store is a
   assert.ok(responses[0].functionResponses[3].response.converted === 170);
   p2.close();
 
-  // Verify Google Search grounding is enabled by default alongside function declarations
-  // and can be disabled cleanly with GEMINI_GOOGLE_SEARCH=false.
+  // Verify Google Search grounding is opt-in (enabled via GEMINI_GOOGLE_SEARCH=true)
+  // so keys/models that reject mixing googleSearch + functionDeclarations stay connected.
   let toolsDefault = [];
   const p3 = await openGemini(config, () => {}, () => {}, {
     createClient: () => ({ live: { connect: async options => {
@@ -198,16 +198,16 @@ test('Gemini Live declares free tools and hides storage tools when no store is a
     } } }),
   });
   p3.close();
-  assert.ok(toolsDefault.some(tool => tool && typeof tool.googleSearch === 'object'));
+  assert.ok(!toolsDefault.some(tool => tool && Object.hasOwn(tool, 'googleSearch')));
 
-  const disabledConfig = readConfig({ GEMINI_API_KEYS: 'provider', GEMINI_GOOGLE_SEARCH: 'false' });
-  let toolsDisabled = [];
-  const p4 = await openGemini(disabledConfig, () => {}, () => {}, {
+  const enabledConfig = readConfig({ GEMINI_API_KEYS: 'provider', GEMINI_GOOGLE_SEARCH: 'true' });
+  let toolsEnabled = [];
+  const p4 = await openGemini(enabledConfig, () => {}, () => {}, {
     createClient: () => ({ live: { connect: async options => {
-      toolsDisabled = options.config.tools;
+      toolsEnabled = options.config.tools;
       return { sendToolResponse() {}, sendRealtimeInput() {}, close() {} };
     } } }),
   });
   p4.close();
-  assert.ok(!toolsDisabled.some(tool => tool && Object.hasOwn(tool, 'googleSearch')));
+  assert.ok(toolsEnabled.some(tool => tool && typeof tool.googleSearch === 'object'));
 });
