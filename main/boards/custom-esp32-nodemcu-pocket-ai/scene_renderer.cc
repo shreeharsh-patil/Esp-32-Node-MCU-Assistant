@@ -360,8 +360,8 @@ void DrawTriangle(lv_layer_t* layer, int x1, int y1, int x2, int y2, int x3, int
     }
     if (y1 == y3)
         return;
-    const int min_y = std::max(y1, layer->_clip_area.y1);
-    const int max_y = std::min(y3, layer->_clip_area.y2);
+    const int min_y = std::max(y1, static_cast<int>(layer->_clip_area.y1));
+    const int max_y = std::min(y3, static_cast<int>(layer->_clip_area.y2));
     for (int y = min_y; y <= max_y; ++y) {
         const bool upper = y < y2 || y1 == y2;
         const int xa = x1 + ((x3 - x1) * (y - y1)) / (y3 - y1);
