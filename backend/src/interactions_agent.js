@@ -19,18 +19,21 @@ const INTERACTION_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,200}$/;
 const NO_RETRY_OPTIONS = Object.freeze({ strategy: 'none' });
 
 const SEARCH_SYSTEM_INSTRUCTION =
-  'Answer the search query using current Google Search results. Respond concisely in 2–4 spoken sentences with exact numbers, dates, and brief source names. Never invent unverified live facts.';
+  'Answer the search query using current Google Search results. Respond concisely in 2–4 factual sentences (matching the query language when appropriate) with exact numbers, dates, and brief source names. Never invent unverified live facts.';
 
 const DRAW_SYSTEM_INSTRUCTION =
-  'You are a compact vector illustrator for a 280x240 color TFT display. Reply with ONLY ONE LINE in this exact format and NO prose, NO markdown, NO code fences:\n' +
+  'You are a minimalist flat-vector icon illustrator for a 280x240 color TFT display. Reply with ONLY ONE LINE in this exact format and NO prose, NO markdown, NO code fences:\n' +
   '<bg_rrggbb>|<op>;<op>;...\n' +
-  'Primitives (all coords integers within x=0..280, y=0..240; colors lowercase 6-digit hex without #; optional trailing opa 10..100):\n' +
+  'Primitives (integers in x=0..280, y=0..240; lowercase 6-digit hex without #; optional trailing opa 10..100):\n' +
   '- c,cx,cy,r,rrggbb[,opa] (circle)\n' +
   '- r,x,y,w,h,rrggbb[,radius[,opa]] (rounded rect)\n' +
   '- e,cx,cy,rx,ry,rrggbb[,opa] (ellipse)\n' +
   '- t,x1,y1,x2,y2,x3,y3,rrggbb[,opa] (filled triangle)\n' +
   '- l,x1,y1,x2,y2,width,rrggbb[,opa] (thick line)\n' +
-  'Paint back-to-front using 14 to 32 clean, bold, recognizable, high-contrast shapes with a rich background, centered main subject, highlights, and cute details so it looks great on a small LCD.';
+  'Art direction (strictly crisp, zero clutter):\n' +
+  '- Use 10 to 24 intentional geometric shapes painted strictly back-to-front: clean background/horizon, subtle ground shadow ellipse if grounded, bold centered main silhouette (~55–70% height with generous margins), secondary structure, then crisp focal details (max 1–2 highlights/eyes).\n' +
+  '- Cohesive limited palette: 1 strong background + 3 to 5 harmonious subject colors with crisp figure-ground contrast.\n' +
+  '- Build clean recognizable silhouettes using rounded rects, triangles, lines, and purposeful ellipses. NO random scattered circles, NO mushy overlapping blobs, NO muddy low-contrast layers, NO stray dots.';
 
 function sanitizeErrorText(raw) {
   return String(raw || '')
@@ -113,7 +116,8 @@ function extractSources(interaction) {
   const seen = new Set();
   const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
   for (const step of steps) {
-    const candidates = step?.result || step?.results || step?.google_search_result?.results || [];
+    const candidates = step?.result || step?.results || step?.google_search_result?.results ||
+      (Array.isArray(step?.google_search_result) ? step.google_search_result : []);
     if (!Array.isArray(candidates)) continue;
     for (const item of candidates) {
       const url = safeHttpsUrl(item?.url || item?.uri);
@@ -255,7 +259,9 @@ export async function searchWithGemini(ai, query, options = {}) {
     const candidates = uniqueModels(primaryModel, SEARCH_FALLBACK_MODELS);
     const timeoutMs = options.fallbackTimeoutMs || options.timeoutMs || SEARCH_FALLBACK_TIMEOUT_MS;
     for (const candidate of candidates) {
-      if (Date.now() - startedAt > 18000 && !options.timeoutMs) break;
+      const remaining = options.timeoutMs ? timeoutMs : 18000 - (Date.now() - startedAt);
+      if (remaining < 1500 && !options.timeoutMs) break;
+      const callTimeout = Math.min(timeoutMs, remaining);
       try {
         const config = {
           tools: [{ googleSearch: {} }],
@@ -265,7 +271,7 @@ export async function searchWithGemini(ai, query, options = {}) {
         };
         const response = await withTimeout(
           ai.models.generateContent({ model: candidate, contents: clean, config }),
-          timeoutMs
+          callTimeout
         );
         const answer = extractGenerateContentText(response).slice(0, MAX_OUTPUT_CHARS);
         if (answer) {
@@ -298,11 +304,12 @@ export async function submitTask(input, options = {}) {
   const clean = input.trim();
   const agent = options.agent;
   if (agent?.baseUrl) {
+    const baseUrl = String(agent.baseUrl).replace(/\/+$/, '');
     const fetcher = options.fetch || fetch;
     const idempotencyKey = options.idempotencyKey || randomUUID();
     const startedAt = Date.now();
     try {
-      const response = await fetcher(`${agent.baseUrl}/v1/runs`, {
+      const response = await fetcher(`${baseUrl}/v1/runs`, {
         method: 'POST',
         headers: agentHeaders(agent, {
           'Content-Type': 'application/json',
@@ -336,7 +343,7 @@ export async function submitTask(input, options = {}) {
   if (!ai?.interactions?.create) {
     return { error: 'Background task engine is not available.' };
   }
-  const model = options.model || DEFAULT_TOOL_MODEL;
+  const model = String(options.model || DEFAULT_TOOL_MODEL).trim() || DEFAULT_TOOL_MODEL;
   const timeoutMs = options.timeoutMs || AGENT_TIMEOUT_MS;
   const startedAt = Date.now();
   try {
@@ -382,10 +389,11 @@ export async function checkTask(taskId, options = {}) {
     if (!RUN_ID_PATTERN.test(runId)) return { error: 'Invalid external agent task ID.' };
     const agent = options.agent;
     if (!agent?.baseUrl) return { error: 'External agent is not configured.' };
+    const baseUrl = String(agent.baseUrl).replace(/\/+$/, '');
     const fetcher = options.fetch || fetch;
     const startedAt = Date.now();
     try {
-      const response = await fetcher(`${agent.baseUrl}/v1/runs/${runId}`, {
+      const response = await fetcher(`${baseUrl}/v1/runs/${runId}`, {
         method: 'GET',
         headers: agentHeaders(agent),
         signal: AbortSignal.timeout(options.timeoutMs || AGENT_TIMEOUT_MS),
@@ -427,7 +435,12 @@ export async function checkTask(taskId, options = {}) {
         taskId: raw,
         status: String(interaction?.status || 'unknown').slice(0, 40),
         ...(output ? { output } : {}),
-        ...(interaction?.error ? { error: String(interaction.error?.message || interaction.error).slice(0, MAX_ERROR_CHARS) } : {}),
+        ...(interaction?.error ? {
+          error: sanitizeErrorText(
+            interaction.error?.message ||
+            (typeof interaction.error === 'string' ? interaction.error : JSON.stringify(interaction.error))
+          ).slice(0, MAX_ERROR_CHARS),
+        } : {}),
       };
     } catch (error) {
       const meta = errorMeta(error);
@@ -444,6 +457,7 @@ const HEX3 = /^#?([0-9a-fA-F]{3})$/;
 const SPEC_START_PATTERN = /#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\s*\|/;
 
 const clampInt = (raw, lo, hi) => {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n)) return null;
   return Math.max(lo, Math.min(hi, n));
@@ -615,7 +629,9 @@ export async function generateDrawing(ai, prompt, options = {}) {
     const candidates = uniqueModels(primaryModel, DRAW_FALLBACK_MODELS);
     const timeoutMs = options.fallbackTimeoutMs || options.timeoutMs || DRAW_FALLBACK_TIMEOUT_MS;
     for (const candidate of candidates) {
-      if (Date.now() - startedAt > 18000 && !options.timeoutMs) break;
+      const remaining = options.timeoutMs ? timeoutMs : 18000 - (Date.now() - startedAt);
+      if (remaining < 1500 && !options.timeoutMs) break;
+      const callTimeout = Math.min(timeoutMs, remaining);
       try {
         const config = {
           systemInstruction: DRAW_SYSTEM_INSTRUCTION,
@@ -628,7 +644,7 @@ export async function generateDrawing(ai, prompt, options = {}) {
             contents: `Draw on a 280x240 screen: ${cleanPrompt}`,
             config,
           }),
-          timeoutMs
+          callTimeout
         );
         const rawText = extractGenerateContentText(response);
         const parsed = sanitizeDrawingSpec(rawText);

@@ -141,8 +141,9 @@ private:
     uint32_t test_rx_errors_ = 0, test_tx_errors_ = 0, test_peak_ = 0;
     uint32_t test_overruns_ = 0;
     int64_t test_finish_ = 0;
-    std::array<char, 96> command_{};
+    std::array<char, 160> command_{};
     size_t command_length_ = 0;
+    bool command_overflow_ = false;
 
     void StartTalk() {
         if (display_)
@@ -293,6 +294,11 @@ private:
         } else if (strncmp(command, "draw ", 5) == 0 && display_) {
             if (!display_->ShowDrawing(command + 5))
                 ESP_LOGW(TAG, "Use draw <rrggbb>|<c/r/e/t/l ops>");
+        } else if (strncmp(command, "weather ", 8) == 0 && display_) {
+            if (!display_->ShowWeather(command + 8))
+                ESP_LOGW(TAG,
+                         "Use weather <city>|<tempC>|<condition>|<humidity>|<windKmh>|<rainChance>|"
+                         "<feelsLike>|<isDay>");
         } else if (strcmp(command, "setup") == 0)
 #if CONFIG_POCKET_HARDWARE_DIAGNOSTICS
             ESP_LOGI(TAG, "Offline diagnostics selected; use conversation firmware for Wi-Fi");
@@ -368,7 +374,7 @@ private:
             ESP_LOGI(TAG,
                      "Commands: handsfree on/off start stop cancel setup diag info colors home "
                      "displaytest display black/white "
-                     "clock timezone IANA_NAME face NAME scene NAME/off mic "
+                     "clock timezone IANA_NAME face NAME scene NAME/off draw SPEC weather SPEC mic "
                      "testaudio tone [long/loud] "
                      "volume N "
                      "wifi-reset CONFIRM factory-reset CONFIRM");
@@ -409,13 +415,21 @@ private:
             uint8_t byte = 0;
             while (uart_read_bytes(UART_NUM_0, &byte, 1, 0) == 1) {
                 if (byte == '\r' || byte == '\n') {
-                    if (command_length_) {
+                    if (command_overflow_) {
+                        ESP_LOGW(TAG, "Serial command too long (max %u bytes); discarded",
+                                 static_cast<unsigned>(command_.size() - 1));
+                    } else if (command_length_) {
                         command_[command_length_] = 0;
                         HandleCommand(command_.data());
                     }
                     command_length_ = 0;
-                } else if (byte >= 32 && byte <= 126 && command_length_ < command_.size() - 1)
-                    command_[command_length_++] = byte;
+                    command_overflow_ = false;
+                } else if (byte >= 32 && byte <= 126) {
+                    if (command_length_ < command_.size() - 1)
+                        command_[command_length_++] = byte;
+                    else
+                        command_overflow_ = true;
+                }
             }
             if (test_until_ && now >= test_until_) {
                 test_peak_ = audio_.Peak();

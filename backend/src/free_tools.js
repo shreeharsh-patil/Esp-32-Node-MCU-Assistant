@@ -38,7 +38,195 @@ const WMO_WEATHER = Object.freeze({
   99: 'thunderstorm with heavy hail',
 });
 
+const WMO_WEATHER_DISPLAY = Object.freeze({
+  0: 'Clear',
+  1: 'Clear',
+  2: 'Partly Cloudy',
+  3: 'Cloudy',
+  45: 'Fog',
+  48: 'Fog',
+  51: 'Drizzle',
+  53: 'Drizzle',
+  55: 'Drizzle',
+  56: 'Drizzle',
+  57: 'Drizzle',
+  61: 'Rain',
+  63: 'Rain',
+  65: 'Heavy Rain',
+  66: 'Rain',
+  67: 'Heavy Rain',
+  71: 'Snow',
+  73: 'Snow',
+  75: 'Snow',
+  77: 'Snow',
+  80: 'Rain',
+  81: 'Rain',
+  82: 'Heavy Rain',
+  85: 'Snow',
+  86: 'Snow',
+  95: 'Thunderstorm',
+  96: 'Thunderstorm',
+  99: 'Thunderstorm',
+});
+
+const DEVANAGARI_CITY_MAP = Object.freeze({
+  'पुणे': 'Pune',
+  'मुंबई': 'Mumbai',
+  'नवी मुंबई': 'Navi Mumbai',
+  'ठाणे': 'Thane',
+  'नागपूर': 'Nagpur',
+  'नागपुर': 'Nagpur',
+  'नाशिक': 'Nashik',
+  'कोल्हापूर': 'Kolhapur',
+  'कोल्हापुर': 'Kolhapur',
+  'सांगली': 'Sangli',
+  'सातारा': 'Satara',
+  'सोलापूर': 'Solapur',
+  'सोलापुर': 'Solapur',
+  'अमरावती': 'Amravati',
+  'जळगाव': 'Jalgaon',
+  'जलगांव': 'Jalgaon',
+  'औरंगाबाद': 'Aurangabad',
+  'छत्रपती संभाजीनगर': 'Sambhajinagar',
+  'छत्रपति संभाजीनगर': 'Sambhajinagar',
+  'संभाजीनगर': 'Sambhajinagar',
+  'दिल्ली': 'Delhi',
+  'नई दिल्ली': 'New Delhi',
+  'नवी दिल्ली': 'New Delhi',
+  'बेंगळुरू': 'Bengaluru',
+  'बेंगलुरु': 'Bengaluru',
+  'बंगलोर': 'Bengaluru',
+  'हैदराबाद': 'Hyderabad',
+  'चेन्नई': 'Chennai',
+  'कोलकाता': 'Kolkata',
+  'अहमदाबाद': 'Ahmedabad',
+  'सुरत': 'Surat',
+  'सूरत': 'Surat',
+  'जयपूर': 'Jaipur',
+  'जयपुर': 'Jaipur',
+  'लखनऊ': 'Lucknow',
+  'इंदौर': 'Indore',
+  'इंदूर': 'Indore',
+  'भोपाळ': 'Bhopal',
+  'भोपाल': 'Bhopal',
+  'गोवा': 'Goa',
+  'पणजी': 'Panaji',
+  'पाटणा': 'Patna',
+  'पटना': 'Patna',
+  'आग्रा': 'Agra',
+  'आगरा': 'Agra',
+  'वाराणसी': 'Varanasi',
+  'चंदीगड': 'Chandigarh',
+  'चंडीगढ़': 'Chandigarh',
+  'कोची': 'Kochi',
+  'तिरुवनंतपुरम': 'Thiruvananthapuram',
+  'गुवाहाटी': 'Guwahati',
+  'कानपूर': 'Kanpur',
+  'कानपुर': 'Kanpur',
+  'नोएडा': 'Noida',
+  'गुरुग्राम': 'Gurugram',
+  'गुड़गांव': 'Gurugram',
+  'शिमला': 'Shimla',
+  'मनाली': 'Manali',
+  'उदयपूर': 'Udaipur',
+  'उदयपुर': 'Udaipur',
+  'लंडन': 'London',
+  'लंदन': 'London',
+  'टोकियो': 'Tokyo',
+  'टोक्यो': 'Tokyo',
+  'दुबई': 'Dubai',
+  'सिंगापूर': 'Singapore',
+  'सिंगापुर': 'Singapore',
+  'पॅरिस': 'Paris',
+  'पेरिस': 'Paris',
+  'न्यूयॉर्क': 'New York',
+  'न्यू यॉर्क': 'New York',
+  'बार्सिलोना': 'Barcelona',
+  'रोम': 'Rome',
+  'बर्लिन': 'Berlin',
+  'सिडनी': 'Sydney',
+});
+
+const LATIN_TRANSLIT_MAP = Object.freeze({
+  ß: 'ss', ø: 'o', Ø: 'O', đ: 'd', Đ: 'D', ł: 'l', Ł: 'L',
+  æ: 'ae', Æ: 'AE', œ: 'oe', Œ: 'OE',
+});
+
 const safeNumber = value => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+const safeInt = value => {
+  const num = safeNumber(value);
+  return num === null ? null : Math.round(num);
+};
+const clampRound = (value, lo, hi) => {
+  const num = safeNumber(value);
+  if (num === null) return null;
+  const rounded = Math.round(num);
+  const clamped = Math.max(lo, Math.min(hi, rounded));
+  return clamped === 0 ? 0 : clamped;
+};
+const normalizeCityQuery = raw => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { name: '', hint: '' };
+  if (Object.hasOwn(DEVANAGARI_CITY_MAP, trimmed)) {
+    return { name: DEVANAGARI_CITY_MAP[trimmed], hint: '' };
+  }
+  const parts = trimmed.split(',').map(part => part.trim()).filter(Boolean);
+  const head = parts[0] || trimmed;
+  const mappedHead = Object.hasOwn(DEVANAGARI_CITY_MAP, head) ? DEVANAGARI_CITY_MAP[head] : head;
+  const hint = parts.length > 1 ? parts.slice(1).join(' ').toLowerCase() : '';
+  return { name: mappedHead, hint };
+};
+const sanitizeDisplayCity = raw => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return 'Local';
+  const mapped = Object.hasOwn(DEVANAGARI_CITY_MAP, trimmed) ? DEVANAGARI_CITY_MAP[trimmed] : trimmed;
+  const ascii = mapped
+    .replace(/[ßøØđĐłŁæÆœŒ]/g, ch => LATIN_TRANSLIT_MAP[ch] || ch)
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[|\r\n\t,.;:/\\_]+/g, ' ')
+    .replace(/[^A-Za-z0-9 -]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s-]+|[\s-]+$/g, '')
+    .slice(0, 24)
+    .replace(/[\s-]+$/g, '')
+    .trim();
+  return ascii || 'Local';
+};
+const displayConditionLabel = (weatherCode, conditionText) => {
+  const code = safeInt(weatherCode);
+  if (code !== null && Object.hasOwn(WMO_WEATHER_DISPLAY, code)) {
+    return WMO_WEATHER_DISPLAY[code];
+  }
+  const text = String(conditionText || '').toLowerCase();
+  if (/thunder|storm|lightning|hail/.test(text)) return 'Thunderstorm';
+  if (/snow|sleet|blizzard|flurr/.test(text)) return 'Snow';
+  if (/heavy rain|violent rain|downpour|torrential/.test(text)) return 'Heavy Rain';
+  if (/drizzle/.test(text)) return 'Drizzle';
+  if (/rain|shower/.test(text)) return 'Rain';
+  if (/fog|mist|haze/.test(text)) return 'Fog';
+  if (/partly/.test(text)) return 'Partly Cloudy';
+  if (/overcast|cloud/.test(text)) return 'Cloudy';
+  if (/clear|sun/.test(text)) return 'Clear';
+  return 'Cloudy';
+};
+
+export function formatWeatherDisplaySpec(weather) {
+  if (!weather || typeof weather !== 'object' || weather.error) return null;
+  const cur = weather.current && typeof weather.current === 'object' ? weather.current : null;
+  if (!cur) return null;
+  const tempC = clampRound(cur.temperatureC, -60, 60);
+  if (tempC === null) return null;
+  const city = sanitizeDisplayCity(weather.location?.name);
+  const condition = displayConditionLabel(cur.weatherCode, cur.condition);
+  const humidity = clampRound(cur.humidityPercent, 0, 100) ?? 0;
+  const windKmh = clampRound(cur.windKmh, 0, 300) ?? 0;
+  const rainChance = clampRound(weather.today?.rainChancePercent, 0, 100) ?? 0;
+  const feelsLike = clampRound(cur.feelsLikeC, -60, 60) ?? tempC;
+  const isDay = cur.isDay === 0 || cur.isDay === false || cur.isDay === '0' ? 0 : 1;
+  return `weather:${city}|${tempC}|${condition}|${humidity}|${windKmh}|${rainChance}|${feelsLike}|${isDay}`;
+}
+
 const safeHttpsUrl = value => {
   try {
     const parsed = new URL(String(value || ''));
@@ -63,16 +251,20 @@ export async function getWeather(city, options = {}) {
   }
   const fetcher = options.fetch || fetch;
   const trimmed = city.trim();
+  const { name: queryCity, hint } = normalizeCityQuery(trimmed);
   try {
     const geoUrl = new URL(WEATHER_GEOCODE_URL);
-    geoUrl.searchParams.set('name', trimmed);
-    geoUrl.searchParams.set('count', '1');
+    geoUrl.searchParams.set('name', queryCity);
+    geoUrl.searchParams.set('count', hint ? '5' : '1');
     geoUrl.searchParams.set('language', 'en');
     geoUrl.searchParams.set('format', 'json');
     const geoRes = await fetchJson(geoUrl.toString(), fetcher, options.timeoutMs || REQUEST_TIMEOUT_MS);
     if (!geoRes.ok) return { error: 'Weather lookup is temporarily unavailable.' };
     const geo = await geoRes.json();
-    const place = Array.isArray(geo?.results) ? geo.results[0] : null;
+    const candidates = Array.isArray(geo?.results) ? geo.results : [];
+    const place = (hint
+      ? candidates.find(item => `${item?.admin1 || ''} ${item?.country || ''}`.toLowerCase().includes(hint))
+      : null) || candidates[0] || null;
     if (!place || safeNumber(place.latitude) === null || safeNumber(place.longitude) === null) {
       return { error: `Could not find a location matching "${trimmed}".` };
     }
@@ -82,7 +274,7 @@ export async function getWeather(city, options = {}) {
     forecastUrl.searchParams.set('longitude', String(place.longitude));
     forecastUrl.searchParams.set(
       'current',
-      'temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m'
+      'temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day'
     );
     forecastUrl.searchParams.set(
       'daily',
@@ -93,15 +285,16 @@ export async function getWeather(city, options = {}) {
     const weatherRes = await fetchJson(forecastUrl.toString(), fetcher, options.timeoutMs || REQUEST_TIMEOUT_MS);
     if (!weatherRes.ok) return { error: 'Weather forecast is temporarily unavailable.' };
     const data = await weatherRes.json();
-    const cur = data?.current || {};
-    const daily = data?.daily || {};
-    const curCode = cur.weather_code;
-    const dayCode = Array.isArray(daily.weather_code) ? daily.weather_code[0] : undefined;
-    return {
+    const cur = data?.current && typeof data.current === 'object' ? data.current : {};
+    const daily = data?.daily && typeof data.daily === 'object' ? data.daily : {};
+    const curCode = safeInt(cur.weather_code);
+    const dayCode = safeInt(Array.isArray(daily.weather_code) ? daily.weather_code[0] : undefined);
+    const isDay = cur.is_day === 0 ? 0 : cur.is_day === 1 ? 1 : null;
+    const result = {
       source: 'Open-Meteo',
       fetchedAt: new Date().toISOString(),
       location: {
-        name: String(place.name || trimmed).slice(0, 80),
+        name: String(place.name || queryCity || trimmed).slice(0, 80),
         region: place.admin1 ? String(place.admin1).slice(0, 80) : null,
         country: place.country ? String(place.country).slice(0, 80) : null,
         timezone: data?.timezone ? String(data.timezone).slice(0, 64) : null,
@@ -111,7 +304,11 @@ export async function getWeather(city, options = {}) {
         feelsLikeC: safeNumber(cur.apparent_temperature),
         humidityPercent: safeNumber(cur.relative_humidity_2m),
         windKmh: safeNumber(cur.wind_speed_10m),
-        condition: WMO_WEATHER[curCode] || 'unknown conditions',
+        weatherCode: curCode,
+        isDay,
+        condition: curCode !== null && Object.hasOwn(WMO_WEATHER, curCode)
+          ? WMO_WEATHER[curCode]
+          : 'unknown conditions',
       },
       today: {
         highC: safeNumber(Array.isArray(daily.temperature_2m_max) ? daily.temperature_2m_max[0] : null),
@@ -119,9 +316,12 @@ export async function getWeather(city, options = {}) {
         rainChancePercent: safeNumber(
           Array.isArray(daily.precipitation_probability_max) ? daily.precipitation_probability_max[0] : null
         ),
-        condition: WMO_WEATHER[dayCode] || null,
+        weatherCode: dayCode,
+        condition: dayCode !== null && Object.hasOwn(WMO_WEATHER, dayCode) ? WMO_WEATHER[dayCode] : null,
       },
     };
+    const displaySpec = formatWeatherDisplaySpec(result);
+    return displaySpec ? { ...result, displaySpec } : result;
   } catch {
     return { error: 'Weather lookup is temporarily unavailable.' };
   }
@@ -162,13 +362,14 @@ export async function lookupWikipedia(topic, options = {}) {
     const searchUrl = new URL(WIKIPEDIA_SEARCH_URL);
     searchUrl.searchParams.set('action', 'opensearch');
     searchUrl.searchParams.set('search', trimmed);
-    searchUrl.searchParams.set('limit', '1');
+    searchUrl.searchParams.set('limit', '3');
     searchUrl.searchParams.set('namespace', '0');
     searchUrl.searchParams.set('format', 'json');
     const searchRes = await fetchJson(searchUrl.toString(), fetcher, timeoutMs);
     if (!searchRes.ok) return { error: `No Wikipedia article found for "${trimmed}".` };
     const found = await searchRes.json();
-    const title = Array.isArray(found?.[1]) && typeof found[1][0] === 'string' ? found[1][0] : null;
+    const candidates = Array.isArray(found?.[1]) ? found[1].filter(item => typeof item === 'string' && item.trim()) : [];
+    const title = candidates.find(item => item.trim().toLowerCase() !== trimmed.toLowerCase()) || candidates[0] || null;
     if (!title) return { error: `No Wikipedia article found for "${trimmed}".` };
     const fallbackRes = await fetchJson(
       WIKIPEDIA_SUMMARY_URL + encodeURIComponent(title.replace(/\s+/g, '_')),
@@ -235,7 +436,7 @@ function tokenizeMath(input) {
 }
 
 export function calculate(expression) {
-  if (typeof expression !== 'string' || !expression.trim() || expression.length > 160) {
+  if (typeof expression !== 'string' || !expression.trim() || expression.trim().length > 160) {
     return { error: 'Math expression must be 1–160 characters.' };
   }
   try {
@@ -329,7 +530,8 @@ export function calculate(expression) {
 }
 
 export async function convertCurrency(amount, from, to, options = {}) {
-  const value = Number(amount);
+  const validAmount = typeof amount === 'number' || (typeof amount === 'string' && amount.trim() !== '');
+  const value = validAmount ? Number(amount) : NaN;
   const src = typeof from === 'string' ? from.trim().toUpperCase() : '';
   const dst = typeof to === 'string' ? to.trim().toUpperCase() : '';
   if (!Number.isFinite(value) || value < 0 || value > 1e12) {

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readConfig } from '../src/config.js';
-import { openGemini } from '../src/gemini.js';
+import { openGemini, instructionsWithMemory, geminiFailureKind } from '../src/gemini.js';
 import { searchWithGemini, submitTask, checkTask, sanitizeDrawingSpec, generateDrawing } from '../src/interactions_agent.js';
 
 test('config validates optional AGENT_BASE_URL and GEMINI_TOOL_MODEL', () => {
@@ -20,6 +20,27 @@ test('config validates optional AGENT_BASE_URL and GEMINI_TOOL_MODEL', () => {
   assert.equal(readConfig({ GEMINI_API_KEYS: 'k1' }).agent, null);
   assert.throws(() => readConfig({ AGENT_BASE_URL: 'http://insecure.example.com' }), /HTTPS origin/);
   assert.throws(() => readConfig({ AGENT_BASE_URL: 'https://agent.example.com/v1' }), /HTTPS origin/);
+  assert.throws(() => readConfig({ SESSION_SECONDS: '0' }), /30-270/);
+  assert.throws(() => readConfig({ GEMINI_KEY_COOLDOWN_SECONDS: '0' }), /15-3600/);
+  const defaults = readConfig({ GEMINI_API_KEYS: 'k1', GEMINI_TOOL_MODEL: '  ', GEMINI_DRAW_MODEL: '  ', GEMINI_VOICE: '  ', ASSISTANT_INSTRUCTIONS: '  ' });
+  assert.equal(defaults.toolModel, 'gemini-4-neon');
+  assert.equal(defaults.drawModel, 'gemini-helium');
+  assert.equal(defaults.voice, 'Kore');
+  assert.match(defaults.instructions, /English.*Hindi.*Marathi.*Hinglish/);
+  assert.match(defaults.instructions, /displayed: true/);
+});
+
+test('instructionsWithMemory enforces EN/HI/MR/Hinglish, weather screen, and displayed guard safely', () => {
+  const prompt = instructionsWithMemory('Base persona.', null);
+  for (const token of ['English', 'Hindi', 'Marathi', 'Hinglish', 'get_weather', 'displayed: true', 'draw_image', 'show_scene', 'set_emotion', 'play_music', 'played is true', 'save_note', 'set_reminder']) {
+    assert.ok(prompt.includes(token), `missing ${token}`);
+  }
+  assert.match(prompt, /Never read raw wire specs aloud/);
+  assert.equal(geminiFailureKind({ error: { status: 'PERMISSION_DENIED' } }), 'key_rejected');
+});
+
+test('openGemini rejects empty key pool clearly', async () => {
+  await assert.rejects(() => openGemini(readConfig({}), () => {}, () => {}), /No Gemini key configured/);
 });
 
 test('searchWithGemini uses Interactions API with google_search and extracts HTTPS sources', async () => {
@@ -165,6 +186,8 @@ test('sanitizeDrawingSpec validates, clamps, strips markdown, and bounds ops', (
   assert.equal(prose.spec, 'draw:112233|c,140,120,40,ffffff;e,140,140,30,20,00ff88');
   assert.equal(sanitizeDrawingSpec('not a drawing'), null);
   assert.equal(sanitizeDrawingSpec('000000|bad,1,2'), null);
+  assert.equal(sanitizeDrawingSpec('000000|c,,,50,ff0000'), null);
+  assert.equal(sanitizeDrawingSpec('000000|c,140,120,,ff0000'), null);
 });
 
 test('generateDrawing uses low thinking and falls back to generateContent when Interactions fails', async () => {
@@ -186,6 +209,8 @@ test('generateDrawing uses low thinking and falls back to generateContent when I
   };
   const drawing = await generateDrawing(mockAi, 'a rocket');
   assert.equal(interactionParams.generation_config.thinking_level, 'low');
+  assert.match(interactionParams.system_instruction, /10 to 24 intentional geometric shapes/);
+  assert.match(interactionParams.system_instruction, /NO random scattered circles/);
   assert.deepEqual(fallbackModels, ['gemini-helium']);
   assert.equal(drawing.shapes, 2);
   assert.match(drawing.spec, /^draw:0b1224\|c,140,120,45,ffaa00;t,140,30,110,90,170,90,ff3333$/);
@@ -276,4 +301,95 @@ test('generateDrawing and draw_image tool send compact draw spec and report disp
   assert.match(toolResponses[0].functionResponses[1].response.error, /rate limited/i);
   assert.equal(toolResponses[0].functionResponses[2].response.displayed, false);
   provider.close();
+});
+
+test('checkTask sanitizes object errors and strips trailing slash on agent baseUrl', async () => {
+  const seenUrls = [];
+  const checked = await checkTask('agent:run_1', {
+    agent: { baseUrl: 'https://agent.example.com///' },
+    fetch: async url => {
+      seenUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': '42' }),
+        text: async () => JSON.stringify({ run_id: 'run_1', status: 'completed', output: 'ok' }),
+      };
+    },
+  });
+  assert.equal(seenUrls[0], 'https://agent.example.com/v1/runs/run_1');
+  assert.equal(checked.status, 'completed');
+
+  const ixErr = await checkTask('ix:job_1', {
+    ai: { interactions: { get: async () => ({ status: 'failed', error: { code: 'INTERNAL' } }) } },
+  });
+  assert.doesNotMatch(ixErr.error, /\[object Object\]/);
+  assert.match(ixErr.error, /INTERNAL/);
+});
+
+test('searchWithGemini extracts sources when google_search_result is an array', async () => {
+  const res = await searchWithGemini({
+    interactions: {
+      create: async () => ({
+        output_text: 'Answer text.',
+        steps: [{ google_search_result: [{ title: 'Src', url: 'https://src.example/a' }] }],
+      }),
+    },
+  }, 'test query');
+  assert.deepEqual(res.sources, [{ title: 'Src', url: 'https://src.example/a' }]);
+});
+
+test('play_music emits bounded PCM chunks without turnComplete and limits to one clip per turn', async () => {
+  const emitted = [];
+  const toolResponses = [];
+  let callbacks;
+  const provider = await openGemini(readConfig({ GEMINI_API_KEYS: 'k1' }), sc => emitted.push(sc), () => {}, {
+    createClient: () => ({ live: { connect: async options => {
+      callbacks = options.callbacks;
+      const musicDecl = options.config.tools[0].functionDeclarations.find(d => d.name === 'play_music');
+      assert.ok(musicDecl);
+      assert.match(musicDecl.description, /raga|lofi|chime/i);
+      return { sendToolResponse: value => toolResponses.push(value), sendRealtimeInput() {}, close() {} };
+    } } }),
+  });
+  callbacks.onmessage({ toolCall: { functionCalls: [
+    { id: 'm1', name: 'play_music', args: { style: 'बांसुरी', durationSeconds: 4 } },
+    { id: 'm2', name: 'play_music', args: { style: 'lofi', durationSeconds: 4 } },
+  ] } });
+  for (let i = 0; i < 40 && !toolResponses.length; i++) await new Promise(done => setTimeout(done, 10));
+  assert.ok(emitted.length > 0);
+  let totalBytes = 0;
+  for (const sc of emitted) {
+    assert.equal(sc.turnComplete, undefined);
+    assert.equal(sc.interrupted, undefined);
+    const part = sc.modelTurn.parts[0].inlineData;
+    assert.equal(part.mimeType, 'audio/pcm;rate=24000');
+    const chunkBytes = Buffer.from(part.data, 'base64').length;
+    assert.ok(chunkBytes > 0 && chunkBytes <= 48000 && chunkBytes % 2 === 0);
+    totalBytes += chunkBytes;
+  }
+  assert.equal(totalBytes, 4 * 48000);
+  const [first, second] = toolResponses[0].functionResponses.map(item => item.response);
+  assert.equal(first.played, true);
+  assert.equal(first.style, 'raga');
+  assert.equal(first.durationSeconds, 4);
+  assert.equal(first.chunks, undefined);
+  assert.equal(second.played, false);
+  assert.match(second.error, /one music clip/i);
+  provider.close();
+
+  // Verify onMessage returning false or throwing yields played: false safely.
+  const failResponses = [];
+  let failCallbacks;
+  const p2 = await openGemini(readConfig({ GEMINI_API_KEYS: 'k1' }), () => false, () => {}, {
+    music: () => ({ style: 'chime', title: 'Zen', mood: 'calm', bpm: 72, durationSeconds: 4, chunks: [Buffer.alloc(100)] }),
+    createClient: () => ({ live: { connect: async options => {
+      failCallbacks = options.callbacks;
+      return { sendToolResponse: value => failResponses.push(value), sendRealtimeInput() {}, close() {} };
+    } } }),
+  });
+  failCallbacks.onmessage({ toolCall: { functionCalls: [{ id: 'm3', name: 'play_music', args: { style: 'chime' } }] } });
+  for (let i = 0; i < 40 && !failResponses.length; i++) await new Promise(done => setTimeout(done, 10));
+  assert.equal(failResponses[0].functionResponses[0].response.played, false);
+  p2.close();
 });

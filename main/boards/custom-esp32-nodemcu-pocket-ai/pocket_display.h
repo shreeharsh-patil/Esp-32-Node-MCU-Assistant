@@ -35,6 +35,7 @@ public:
     bool PreviewExpression(const char* expression);
     bool ShowScene(const char* name, uint32_t duration_ms = 20000);
     bool ShowDrawing(const char* spec, uint32_t duration_ms = 25000);
+    bool ShowWeather(const char* spec, uint32_t duration_ms = 25000);
     void ShowClock(bool show);
     void StartDisplayTest();
     void HoldDisplayTest(pocket::PanelPattern pattern);
@@ -69,15 +70,20 @@ private:
     pocket::face::Mode preview_mode_ = pocket::face::Mode::Idle;
     int previous_state_ = -1;
     uint32_t timer_period_ms_ = 33;
+    uint32_t error_seq_ = 0, scene_error_seq_ = 0;
+    uint32_t backoff_period_ms_ = 0;
+    uint64_t backoff_until_ = 0;
     std::atomic<uint32_t> ticks_{0}, refreshes_{0}, slow_ticks_{0};
     std::atomic<uint32_t> refresh_us_{0}, max_refresh_us_{0};
     uint64_t refresh_started_ = 0;
     void Tick();
+    void SetTimerPeriod(uint32_t period_ms);
     void UpdateClockMode();
     void BeginPanelTest(pocket::PanelPattern pattern, bool sequence);
     void EndPanelTest();
     bool ApplyScene(const char* name, uint32_t duration_ms);
     bool ApplyDrawing(const char* spec, uint32_t duration_ms);
+    bool ApplyWeather(const char* spec, uint32_t duration_ms);
     void Caption(const char* text, uint32_t duration_ms = 8000, bool dialogue = false);
     static void RefreshEvent(lv_event_t* event);
 };

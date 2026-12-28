@@ -47,6 +47,7 @@ void PocketDisplay::RefreshEvent(lv_event_t* event) {
         self->refresh_started_ = esp_timer_get_time();
     } else if (lv_event_get_code(event) == LV_EVENT_RENDER_READY && self->refresh_started_) {
         const uint32_t elapsed = esp_timer_get_time() - self->refresh_started_;
+        self->refresh_started_ = 0;
         self->refresh_us_.store(elapsed);
         if (elapsed > self->max_refresh_us_.load())
             self->max_refresh_us_.store(elapsed);
@@ -102,12 +103,20 @@ void PocketDisplay::Caption(const char* text, uint32_t duration_ms, bool dialogu
     caption_is_dialogue_ = dialogue;
 }
 
+void PocketDisplay::SetTimerPeriod(uint32_t period_ms) {
+    if (period_ms != timer_period_ms_) {
+        timer_period_ms_ = period_ms;
+        if (animation_)
+            lv_timer_set_period(animation_, period_ms);
+    }
+}
+
 void PocketDisplay::Tick() {
     if (!renderer_)
         return;
     const uint64_t now = Now();
     const auto state = Application::GetInstance().GetDeviceState();
-    if (last_tick_ && now - last_tick_ > 145)
+    if (last_tick_ && now - last_tick_ > std::max<uint32_t>(145, timer_period_ms_ + 80))
         slow_ticks_.fetch_add(1);
     last_tick_ = now;
     ticks_.fetch_add(1);
@@ -156,7 +165,8 @@ void PocketDisplay::Tick() {
 #else
             !connected_ && state == kDeviceStateIdle && now - boot_at_ > 4000;
 #endif
-        if (now >= scene_until_ || color_test_ || error_ || disconnected_now ||
+        const bool new_error = error_ && error_seq_ != scene_error_seq_;
+        if (now >= scene_until_ || color_test_ || new_error || disconnected_now ||
             state == kDeviceStateFatalError || clock_state_.Mode() == pocket::DisplayMode::CLOCK) {
             scene_renderer_->Hide();
             scene_until_ = 0;
@@ -168,11 +178,13 @@ void PocketDisplay::Tick() {
             renderer_->Visible(false);
             clock_renderer_->Visible(false);
             lv_obj_add_flag(caption_, LV_OBJ_FLAG_HIDDEN);
-            scene_renderer_->Update(now);
-            if (timer_period_ms_ != 80) {
-                timer_period_ms_ = 80;
-                lv_timer_set_period(animation_, 80);
-            }
+            const auto current_scene = scene_renderer_->Current();
+            if (current_scene != pocket::Scene::Drawing)
+                scene_renderer_->Update(now);
+            const uint32_t scene_period = current_scene == pocket::Scene::Drawing   ? 250
+                                          : current_scene == pocket::Scene::Weather ? 200
+                                                                                    : 80;
+            SetTimerPeriod(scene_period);
             return;
         }
     }
@@ -183,15 +195,13 @@ void PocketDisplay::Tick() {
         clock_renderer_->Update(pocket::FormatClock(epoch, local));
         // Continue microphone observation at 20Hz without redrawing an
         // unchanged clock. LVGL invalidates digits/date only on actual changes.
-        if (timer_period_ms_ != 50) {
-            timer_period_ms_ = 50;
-            lv_timer_set_period(animation_, 50);
-        }
+        SetTimerPeriod(50);
         return;
     }
     if (turn_pose_.TimedOut(now)) {
         turn_pose_.Reset();
         error_ = true;
+        ++error_seq_;
         Caption("Let's try again.\nReconnecting...", 15000);
     }
 #if CONFIG_POCKET_HARDWARE_DIAGNOSTICS
@@ -250,13 +260,21 @@ void PocketDisplay::Tick() {
         lv_obj_add_flag(caption_, LV_OBJ_FLAG_HIDDEN);
     renderer_->Draw(engine_.Step(now, mode, microphone, playback, compact));
     uint32_t period = mode == Mode::Sleepy ? 100 : mode == Mode::Idle ? 66 : 33;
-    if (refresh_us_.load() > 28000)
-        period = std::max<uint32_t>(period, 66);
-    if (period != timer_period_ms_) {
-        timer_period_ms_ = period;
-        if (animation_)
-            lv_timer_set_period(animation_, period);
+    const uint32_t refresh = refresh_us_.load();
+    if (refresh > 80000) {
+        backoff_period_ms_ = std::max<uint32_t>(backoff_period_ms_, 100);
+        backoff_until_ = now + 2000;
+    } else if (refresh > 45000) {
+        backoff_period_ms_ = std::max<uint32_t>(backoff_period_ms_, 80);
+        backoff_until_ = now + 2000;
+    } else if (refresh > 28000) {
+        backoff_period_ms_ = std::max<uint32_t>(backoff_period_ms_, 66);
+        backoff_until_ = now + 2000;
+    } else if (now >= backoff_until_) {
+        backoff_period_ms_ = 0;
     }
+    period = std::max<uint32_t>(period, backoff_period_ms_);
+    SetTimerPeriod(period);
 }
 
 void PocketDisplay::SetStatus(const char* status) {
@@ -267,6 +285,7 @@ void PocketDisplay::SetStatus(const char* status) {
     if (status &&
         (std::strcmp(status, Lang::Strings::ERROR) == 0 || std::strstr(status, "error"))) {
         error_ = true;
+        ++error_seq_;
         Caption("Something went wrong.\nPlease try again.", 15000);
     } else if (status && (std::strcmp(status, Lang::Strings::STANDBY) == 0 ||
                           std::strcmp(status, Lang::Strings::LISTENING) == 0 ||
@@ -303,7 +322,12 @@ void PocketDisplay::WifiFeedback(const char* status, const char* detail) {
                       ? 30000
                       : 6000);
     wifi_feedback_ = true;
-    error_ = std::strstr(status, "failed") != nullptr;
+    if (std::strstr(status, "failed") != nullptr) {
+        error_ = true;
+        ++error_seq_;
+    } else {
+        error_ = false;
+    }
     connected_ = std::strcmp(status, "Connected") == 0;
     if (connected_ || std::strcmp(status, "Connecting to Wi-Fi") == 0) {
         setup_hint_[0] = 0;
@@ -391,6 +415,10 @@ void PocketDisplay::SetEmotion(const char* emotion) {
         ApplyDrawing(emotion + 5, 25000);
         return;
     }
+    if (emotion && std::strncmp(emotion, "weather:", 8) == 0) {
+        ApplyWeather(emotion + 8, 25000);
+        return;
+    }
     emotion_mode_ = Mode::Idle;
     if (emotion) {
         if (std::strcmp(emotion, "happy") == 0 || std::strcmp(emotion, "laughing") == 0 ||
@@ -418,9 +446,11 @@ bool PocketDisplay::ApplyScene(const char* name, uint32_t duration_ms) {
         scene_renderer_->Hide();
         scene_until_ = 0;
         clock_state_.Face();
-        renderer_->Visible(true);
-        clock_renderer_->Visible(false);
-        rendered_mode_ = pocket::DisplayMode::FACE;
+        if (!panel_test_active_) {
+            renderer_->Visible(true);
+            clock_renderer_->Visible(false);
+            rendered_mode_ = pocket::DisplayMode::FACE;
+        }
         caption_until_ = 0;
         ESP_LOGI(TAG, "Scene cleared; restored FACE");
         return true;
@@ -430,17 +460,22 @@ bool PocketDisplay::ApplyScene(const char* name, uint32_t duration_ms) {
         ESP_LOGW(TAG, "Unknown scene: %s", name);
         return false;
     }
+    if (Application::GetInstance().GetDeviceState() == kDeviceStateFatalError)
+        return false;
     if (panel_test_active_)
         EndPanelTest();
     color_test_ = false;
     renderer_->ColorTest(false);
     clock_state_.Face();
+    rendered_mode_ = pocket::DisplayMode::FACE;
     renderer_->Visible(false);
     clock_renderer_->Visible(false);
     lv_obj_add_flag(caption_, LV_OBJ_FLAG_HIDDEN);
     const uint64_t now = Now();
     scene_renderer_->Show(scene, now);
     scene_until_ = now + duration_ms;
+    scene_error_seq_ = error_seq_;
+    SetTimerPeriod(80);
     ESP_LOGI(TAG, "Scene %s active for %lums", pocket::SceneName(scene),
              static_cast<unsigned long>(duration_ms));
     return true;
@@ -456,20 +491,25 @@ bool PocketDisplay::ShowScene(const char* name, uint32_t duration_ms) {
 bool PocketDisplay::ApplyDrawing(const char* spec, uint32_t duration_ms) {
     if (!scene_renderer_ || !renderer_ || !clock_renderer_ || !spec)
         return false;
-    if (panel_test_active_)
-        EndPanelTest();
-    color_test_ = false;
-    renderer_->ColorTest(false);
-    clock_state_.Face();
+    if (Application::GetInstance().GetDeviceState() == kDeviceStateFatalError)
+        return false;
     const uint64_t now = Now();
     if (!scene_renderer_->ShowDrawing(spec, now)) {
         ESP_LOGW(TAG, "Invalid drawing spec");
         return false;
     }
+    if (panel_test_active_)
+        EndPanelTest();
+    color_test_ = false;
+    renderer_->ColorTest(false);
+    clock_state_.Face();
+    rendered_mode_ = pocket::DisplayMode::FACE;
     renderer_->Visible(false);
     clock_renderer_->Visible(false);
     lv_obj_add_flag(caption_, LV_OBJ_FLAG_HIDDEN);
     scene_until_ = now + duration_ms;
+    scene_error_seq_ = error_seq_;
+    SetTimerPeriod(250);
     ESP_LOGI(TAG, "Drawing active: %u shapes for %lums",
              static_cast<unsigned>(scene_renderer_->DrawingOps()),
              static_cast<unsigned long>(duration_ms));
@@ -481,6 +521,39 @@ bool PocketDisplay::ShowDrawing(const char* spec, uint32_t duration_ms) {
     if (!lock)
         return false;
     return ApplyDrawing(spec, duration_ms);
+}
+
+bool PocketDisplay::ApplyWeather(const char* spec, uint32_t duration_ms) {
+    if (!scene_renderer_ || !renderer_ || !clock_renderer_ || !spec)
+        return false;
+    if (Application::GetInstance().GetDeviceState() == kDeviceStateFatalError)
+        return false;
+    const uint64_t now = Now();
+    if (!scene_renderer_->ShowWeather(spec, now)) {
+        ESP_LOGW(TAG, "Invalid weather spec");
+        return false;
+    }
+    if (panel_test_active_)
+        EndPanelTest();
+    color_test_ = false;
+    renderer_->ColorTest(false);
+    clock_state_.Face();
+    rendered_mode_ = pocket::DisplayMode::FACE;
+    renderer_->Visible(false);
+    clock_renderer_->Visible(false);
+    lv_obj_add_flag(caption_, LV_OBJ_FLAG_HIDDEN);
+    scene_until_ = now + duration_ms;
+    scene_error_seq_ = error_seq_;
+    SetTimerPeriod(200);
+    ESP_LOGI(TAG, "Weather active for %lums", static_cast<unsigned long>(duration_ms));
+    return true;
+}
+
+bool PocketDisplay::ShowWeather(const char* spec, uint32_t duration_ms) {
+    DisplayLockGuard lock(this);
+    if (!lock)
+        return false;
+    return ApplyWeather(spec, duration_ms);
 }
 void PocketDisplay::SetTheme(Theme* theme) {
     DisplayLockGuard lock(this);
@@ -523,8 +596,19 @@ void PocketDisplay::ColorTest(bool show) {
         EndPanelTest();
     color_test_ = show;
     if (show) {
+        const bool was_scene = scene_renderer_ && scene_renderer_->Active();
+        if (was_scene) {
+            scene_renderer_->Hide();
+            scene_until_ = 0;
+        }
         clock_state_.Face();
-        UpdateClockMode();
+        if (was_scene && clock_renderer_) {
+            renderer_->Visible(true);
+            clock_renderer_->Visible(false);
+            rendered_mode_ = pocket::DisplayMode::FACE;
+        } else {
+            UpdateClockMode();
+        }
     }
     renderer_->ColorTest(show);
     if (!show)
@@ -537,8 +621,6 @@ bool PocketDisplay::PreviewExpression(const char* expression) {
     const auto state = Application::GetInstance().GetDeviceState();
     if (state != kDeviceStateIdle && state != kDeviceStateWifiConfiguring)
         return false;
-    clock_state_.Face();
-    UpdateClockMode();
     const struct {
         const char* name;
         Mode mode;
@@ -557,6 +639,24 @@ bool PocketDisplay::PreviewExpression(const char* expression) {
                    {"processing", Mode::Processing}};
     for (const auto& choice : choices) {
         if (std::strcmp(expression, choice.name) == 0) {
+            if (panel_test_active_)
+                EndPanelTest();
+            const bool was_scene = scene_renderer_ && scene_renderer_->Active();
+            if (was_scene) {
+                scene_renderer_->Hide();
+                scene_until_ = 0;
+            }
+            color_test_ = false;
+            if (renderer_)
+                renderer_->ColorTest(false);
+            clock_state_.Face();
+            if (was_scene && renderer_ && clock_renderer_) {
+                renderer_->Visible(true);
+                clock_renderer_->Visible(false);
+                rendered_mode_ = pocket::DisplayMode::FACE;
+            } else {
+                UpdateClockMode();
+            }
             preview_mode_ = choice.mode;
             preview_until_ = Now() + 10000;
             ESP_LOGI(TAG,
@@ -570,13 +670,15 @@ bool PocketDisplay::PreviewExpression(const char* expression) {
 }
 void PocketDisplay::PrintUiDiagnostics() const {
     DisplayLockGuard lock(const_cast<PocketDisplay*>(this));
-    const auto epoch = std::time(nullptr);
-    std::tm local{};
-    localtime_r(&epoch, &local);
-    const auto text = pocket::FormatClock(epoch, local);
-    ESP_LOGI("PocketClock", "CLOCK mode=%s valid=%d local=%s %s date=%s timezone=%s",
-             clock_state_.Mode() == pocket::DisplayMode::CLOCK ? "CLOCK" : "FACE", text.valid,
-             text.time, text.period, text.date, pocket::ClockTimezone().c_str());
+    if (lock) {
+        const auto epoch = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&epoch, &local);
+        const auto text = pocket::FormatClock(epoch, local);
+        ESP_LOGI("PocketClock", "CLOCK mode=%s valid=%d local=%s %s date=%s timezone=%s",
+                 clock_state_.Mode() == pocket::DisplayMode::CLOCK ? "CLOCK" : "FACE", text.valid,
+                 text.time, text.period, text.date, pocket::ClockTimezone().c_str());
+    }
     ESP_LOGI(TAG,
              "UI ticks=%lu refreshes=%lu slow_ticks=%lu latest_refresh_us=%lu max_refresh_us=%lu; "
              "strip=%dB",
@@ -586,7 +688,8 @@ void PocketDisplay::PrintUiDiagnostics() const {
 
 void PocketDisplay::UpdateClockMode() {
     const auto mode = clock_state_.Mode();
-    if (panel_test_active_ || !clock_renderer_ || !renderer_ || rendered_mode_ == mode)
+    if (panel_test_active_ || (scene_renderer_ && scene_renderer_->Active()) || !clock_renderer_ ||
+        !renderer_ || rendered_mode_ == mode)
         return;
     rendered_mode_ = mode;
     const bool clock = mode == pocket::DisplayMode::CLOCK;
@@ -604,7 +707,8 @@ void PocketDisplay::ShowClock(bool show) {
         return;
     if (panel_test_active_)
         EndPanelTest();
-    if (scene_renderer_ && scene_renderer_->Active()) {
+    const bool was_scene = scene_renderer_ && scene_renderer_->Active();
+    if (was_scene) {
         scene_renderer_->Hide();
         scene_until_ = 0;
     }
@@ -615,7 +719,17 @@ void PocketDisplay::ShowClock(bool show) {
     } else {
         clock_state_.Face();
     }
-    UpdateClockMode();
+    if (was_scene && renderer_ && clock_renderer_) {
+        rendered_mode_ = show ? pocket::DisplayMode::CLOCK : pocket::DisplayMode::FACE;
+        renderer_->Visible(!show);
+        clock_renderer_->Visible(show);
+        lv_obj_add_flag(caption_, LV_OBJ_FLAG_HIDDEN);
+        if (!show)
+            caption_until_ = 0;
+        ESP_LOGI("PocketClock", "Display mode %s", show ? "CLOCK" : "FACE");
+    } else {
+        UpdateClockMode();
+    }
 }
 
 void PocketDisplay::BeginPanelTest(pocket::PanelPattern pattern, bool sequence) {
