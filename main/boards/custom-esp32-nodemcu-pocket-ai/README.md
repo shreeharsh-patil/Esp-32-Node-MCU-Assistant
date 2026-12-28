@@ -57,10 +57,35 @@ reply playback drains. Idle channel closures reopen automatically, with failed
 attempts backed off from 2 seconds to 60 seconds. Setup, playback,
 offline periods and manual recordings do not trigger automatic opens. The lite
 engine streams microphone audio through your backend to Gemini while Listening. This is server
-speech detection, not an on-device wake word. There is no microphone capture
-for interruption during replies. Serial `handsfree off` (or `stop`) pauses
+speech detection, not an on-device wake word.
+
+You can interrupt a reply by speaking over it. This board has no echo
+cancellation, so the firmware learns how loud the speaker is at the microphone
+during the first half second of each reply, then stops the reply only for a
+voice clearly above that echo. The first fraction of a second of your sentence
+is not sent. If replies cut themselves off, send serial `bargein off`;
+`bargein on` turns it back on, and reboot defaults to on. If your voice does not
+interrupt, lower the volume or move the microphone away from the speaker.
+The serial log prints the learned `echo coupling` after each reply. Serial `handsfree off` (or `stop`) pauses
 automatic listening; `handsfree on` resumes. Reboot defaults to on. Offline
 diagnostic firmware keeps manual controls and never auto-connects.
+
+### Modes
+
+Say for example "work mode on", "study mode on", "music mode on" or "good night".
+The face puts on a costume: `work` (tied ribbon, laptop), `study` (glasses, book),
+`music` (headphones), `sleep`, `workout`, `cooking`, `party`, `chill`, `coffee`,
+`gaming`. "Mode off" returns to `normal`. Headphones also appear while a tune plays.
+
+Work mode is silent: the backend discards every reply until it hears "work mode
+off" or "work mode disable" (also in Hindi, Hinglish and Marathi). To hear that
+phrase it must keep listening, so room audio still goes to Gemini and uses quota.
+Stop the conversation with BOOT if you do not want that. A mode survives a
+reconnect but not a restart.
+
+Serial `mode NAME` tests a costume without voice. Costumes are drawn from shapes
+in `costume.h`; preview them on a PC with `scripts/pocket_ui_sim`
+(`pocket_costume_sim`) and `scripts/pocket_costume_preview.py`.
 
 Optional PTT uses a 35 ms debounce, a 2.5-second startup delay, and requires a released
 button before arming. GPIO0 is never driven. Release BOOT before power-on/reset

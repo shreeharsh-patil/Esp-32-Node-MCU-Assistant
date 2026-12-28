@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "application.h"
+#include "barge_in.h"
 #include "config.h"
 #include "device_state_machine.h"
 #include "hands_free_policy.h"
@@ -90,6 +91,9 @@ public:
     std::string GetCustomBackendUrl() const override { return pocket::BackendUrl(); }
     std::string GetCustomBackendToken() const override { return pocket::BackendToken(); }
     std::string GetTimeZone() const override { return pocket::ClockTimezone(); }
+    std::string GetSessionMode() const override {
+        return display_ ? display_->ActivityName() : "normal";
+    }
     Display* GetDisplay() override {
         return display_ ? static_cast<Display*>(display_) : &fallback_;
     }
@@ -132,6 +136,10 @@ private:
     pocket::HandsFreePolicy hands_free_policy_;
     std::atomic<bool> hands_free_enabled_{true};
     bool was_speaking_ = false;
+    pocket::BargeInDetector barge_in_;
+    std::atomic<bool> barge_in_enabled_{true};
+    bool monitoring_reply_ = false;
+    uint32_t reply_mic_peak_ = 0, reply_speaker_peak_ = 0;
 #endif
     std::atomic<bool> pressed_{false};
     bool armed_ = false;
@@ -196,6 +204,42 @@ private:
     }
 
 #if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
+    void PollBargeIn() {
+        auto& app = Application::GetInstance();
+        const bool active = barge_in_enabled_.load() && hands_free_enabled_.load() && !pressed_ &&
+                            !test_until_ && audio_.Ready() &&
+                            app.GetDeviceState() == kDeviceStateSpeaking;
+        uint32_t mic = 0;
+        if (!active) {
+            if (monitoring_reply_)
+                ESP_LOGI(TAG, "Barge-in: reply ended, echo coupling=%.2f, peak mic=%lu speaker=%lu",
+                         barge_in_.Coupling(), reply_mic_peak_, reply_speaker_peak_);
+            monitoring_reply_ = false;
+            return;
+        }
+        if (!monitoring_reply_) {
+            monitoring_reply_ = true;
+            barge_in_.Reset();
+            reply_mic_peak_ = reply_speaker_peak_ = 0;
+            // Drop the tail of the question still sitting in the DMA ring.
+            for (int i = 0; i < 8 && audio_.MonitorMic(mic); ++i) {
+            }
+            return;
+        }
+        for (int i = 0; i < 8 && audio_.MonitorMic(mic); ++i) {
+            const uint32_t reference = audio_.EchoReferenceRms();
+            reply_mic_peak_ = std::max(reply_mic_peak_, mic);
+            reply_speaker_peak_ = std::max(reply_speaker_peak_, reference);
+            if (!barge_in_.Feed(mic, reference))
+                continue;
+            ESP_LOGI(TAG, "Barge-in: voice mic=%lu over echo threshold=%.0f", mic,
+                     barge_in_.Threshold(reference));
+            monitoring_reply_ = false;
+            app.Schedule([]() { Application::GetInstance().InterruptReply(); });
+            return;
+        }
+    }
+
     void PollHandsFree(uint64_t now_ms) {
         auto& app = Application::GetInstance();
         const auto state = app.GetDeviceState();
@@ -257,9 +301,9 @@ private:
 #if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
         network_.Diagnostics();
         ESP_LOGI(TAG,
-                 "HANDS_FREE enabled=%d; server VAD, half-duplex (PTT/button barge-in interrupts "
-                 "replies)",
-                 hands_free_enabled_.load());
+                 "HANDS_FREE enabled=%d barge_in=%d; server VAD, speak over the reply or press "
+                 "PTT to interrupt",
+                 hands_free_enabled_.load(), barge_in_enabled_.load());
 #endif
         ESP_LOGI(TAG, "STATE %s; physical tests require observed signals/sound; no synthetic PASS",
                  DeviceStateMachine::GetStateName(Application::GetInstance().GetDeviceState()));
@@ -284,9 +328,23 @@ private:
             if (!enabled && !pressed_)
                 app.StopListening();
             GetDisplay()->ShowNotification(enabled ? "Hands-free on" : "Hands-free paused");
+        } else if (strcmp(command, "bargein on") == 0 || strcmp(command, "bargein off") == 0) {
+            const bool enabled = strcmp(command, "bargein on") == 0;
+            barge_in_enabled_.store(enabled);
+            GetDisplay()->ShowNotification(enabled ? "Voice interrupt on" : "Voice interrupt off");
         }
 #endif
-        else if (strcmp(command, "cancel") == 0) {
+        else if (strncmp(command, "mode ", 5) == 0 && display_) {
+            if (!display_->SetActivity(command + 5))
+                ESP_LOGW(TAG,
+                         "Modes: normal work study music sleep workout cooking party chill coffee "
+                         "gaming");
+#if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
+            // The backend learns the mode from the next session hello.
+            else if (app.GetDeviceState() == kDeviceStateListening)
+                app.ToggleChatState();
+#endif
+        } else if (strcmp(command, "cancel") == 0) {
             pressed_ = false;
 #if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
             hands_free_policy_.Reset(static_cast<uint64_t>(esp_timer_get_time() / 1000));
@@ -405,9 +463,11 @@ private:
             });
         } else
             ESP_LOGI(TAG,
-                     "Commands: handsfree on/off start stop cancel setup diag info colors home "
+                     "Commands: handsfree on/off bargein on/off start stop cancel setup diag info "
+                     "colors home "
                      "displaytest display black/white "
-                     "clock timezone IANA_NAME face NAME scene NAME/off draw SPEC weather SPEC mic "
+                     "clock timezone IANA_NAME mode NAME face NAME scene NAME/off draw SPEC "
+                     "weather SPEC mic "
                      "testaudio tone [long/loud] "
                      "volume N "
                      "wifi-reset CONFIRM factory-reset CONFIRM");
@@ -497,6 +557,7 @@ private:
                 StopTalk();
 #if !CONFIG_POCKET_HARDWARE_DIAGNOSTICS
             PollHandsFree(static_cast<uint64_t>(now / 1000));
+            PollBargeIn();
 #endif
 #if CONFIG_POCKET_HARDWARE_DIAGNOSTICS
             if (now > next_heap) {

@@ -9,6 +9,10 @@ import wave
 import zlib
 
 
+MODES = ['normal', 'work', 'study', 'music', 'sleep', 'workout', 'cooking', 'party',
+         'chill', 'coffee', 'gaming']
+
+
 class PcmSerialTransport:
     """Follow complete firmware baud markers, including across serial reads."""
     def __init__(self, port):
@@ -79,7 +83,8 @@ def main():
     parser.add_argument('--volume', type=int, help='Set the speaker volume 0..100 before commands (writes only audio preference)')
     parser.add_argument('--command', action='append', default=[],
                         choices=['diag', 'info', 'colors', 'home', 'clock', 'displaytest',
-                                 'display-black', 'display-white', 'mic', 'tone', 'tone-long', 'tone-loud', 'testaudio'])
+                                 'display-black', 'display-white', 'mic', 'tone', 'tone-long', 'tone-loud', 'testaudio',
+                                 *(f'mode {name}' for name in MODES)])
     parser.add_argument('--output', required=True)
     parser.add_argument('--wav', type=Path, help='Export the last complete mic recording to WAV')
     parser.add_argument('--extract-only', action='store_true', help='Read --output as an existing log')

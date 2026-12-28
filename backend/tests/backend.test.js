@@ -6,7 +6,7 @@ import WebSocket from 'ws';
 import OpusScript from 'opusscript';
 import { createBackend } from '../src/server.js';
 import { readConfig, authorized } from '../src/config.js';
-import { VoiceBridge, softLimitSample } from '../src/bridge.js';
+import { VoiceBridge, softLimitSample, MAX_PENDING_BYTES, MAX_PENDING_EVENTS } from '../src/bridge.js';
 
 // Provider doubles are restricted to tests. Production always uses Google Live.
 const config = readConfig({ PUBLIC_BASE_URL: 'https://assistant.example.com',
@@ -261,8 +261,8 @@ test('paced Opus stays bounded across provider pauses and decodes directly at th
   try {
     bridge.startReply();
     for (let i = 0; i < 18; i++) await bridge.sendFrame(tone(1440, 24000));
-    assert.equal(sent.filter(frame => frame.at === 1000).length, 9);
-    assert.equal(now, 1540); // 1080 ms speech sent with only a bounded 480 ms lead.
+    assert.equal(sent.filter(frame => frame.at === 1000).length, 13);
+    assert.equal(now, 1300); // 1080 ms speech sent with only a bounded 720 ms lead.
     for (const frame of sent) {
       const decoded = decoder.decode(frame.packet);
       assert.equal(decoded.length, 1920); // 960 samples, no separate resampler.
@@ -271,8 +271,8 @@ test('paced Opus stays bounded across provider pauses and decodes directly at th
     now += 3000; // A provider stall never creates an unlimited catch-up burst.
     const resumedAt = now;
     for (let i = 0; i < 18; i++) await bridge.sendFrame(tone(1440, 24000));
-    assert.equal(sent.filter(frame => frame.at === resumedAt).length, 9);
-    assert.equal(now, resumedAt + 540);
+    assert.equal(sent.filter(frame => frame.at === resumedAt).length, 13);
+    assert.equal(now, resumedAt + 300);
   } finally {
     bridge.destroy(); decoder.delete();
     await bridge.worker;
@@ -318,7 +318,7 @@ test('provider format, queue growth and text are bounded', async () => {
   assert.throws(() => bridge.enqueue({ modelTurn: { parts: [{ inlineData: { mimeType: 'audio/wav', data: 'AAAA' } }] } }), /format/);
   assert.throws(() => bridge.enqueue({ modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AA==' } }] } }), /PCM/);
   assert.throws(() => bridge.enqueue({ outputTranscription: { text: 'x'.repeat(5000) } }), /text/);
-  for (let i = 0; i < 1024; i++) bridge.enqueue({ turnComplete: true });
+  for (let i = 0; i < MAX_PENDING_EVENTS; i++) bridge.enqueue({ turnComplete: true });
   assert.throws(() => bridge.enqueue({ turnComplete: true }), /backpressure/);
   bridge.provider = { close() { throw new Error('Already closed'); } };
   bridge.destroy();
@@ -429,6 +429,33 @@ test('abort stops playback without closing the socket and enables instant PTT ba
   assert.equal(messages.filter(Buffer.isBuffer).length, countAfterAbort);
 });
 
+test('audio left over from an aborted turn is not replayed, and the next turn plays', async () => {
+  let now = 1000;
+  const sent = [];
+  const ws = { readyState: 1, bufferedAmount: 0, send: value => sent.push(Buffer.isBuffer(value) ? value : JSON.parse(value)), close() {} };
+  const bridge = new VoiceBridge(ws, { now: () => now, sleep: async ms => { now += ms; } });
+  bridge.provider = { sendAudio() {}, finishInput() {}, close() {} };
+  const starts = () => sent.filter(m => m.type === 'tts' && m.state === 'start').length;
+  try {
+    bridge.enqueue({ outputTranscription: { text: 'Long answer' } });
+    await until(() => bridge.speaking);
+    bridge.handleControl({ type: 'abort' });
+    bridge.handleControl({ type: 'listen', state: 'start', mode: 'auto' });
+    bridge.enqueue({ outputTranscription: { text: 'stale tail' } });
+    await sleep(20);
+    assert.equal(bridge.speaking, false);
+    assert.equal(bridge.listening, true);
+    assert.equal(starts(), 1);
+    bridge.enqueue({ interrupted: true });
+    bridge.enqueue({ outputTranscription: { text: 'New answer' } });
+    await until(() => bridge.speaking);
+    assert.equal(starts(), 2);
+  } finally {
+    bridge.destroy();
+    await bridge.worker;
+  }
+});
+
 test('listen:start during speaking blocks echo while playing and resumes once tts:stop completes', async () => {
   let now = 1000;
   const sent = [];
@@ -497,7 +524,7 @@ test('interrupted clears a full queue cleanly and enqueue rejects backpressure a
   try {
     bridge.startReply();
     const bigChunk = tone(30000, 24000).toString('base64'); // 60,000 B each.
-    for (let i = 0; i < 17; i++) {
+    for (let i = 0; i < Math.floor(MAX_PENDING_BYTES / 60000); i++) {
       assert.equal(bridge.enqueue({ modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: bigChunk } }] } }), true);
     }
     const queueBefore = bridge.queue.length;
@@ -542,7 +569,7 @@ test('server onMessage returns boolean, survives backpressure without closing WS
   const bigChunk = tone(30000, 24000).toString('base64'); // 60,000 B each.
   assert.equal(f.reply({ modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: bigChunk } }] } }), true);
   let sawFalse = false;
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < MAX_PENDING_BYTES / 60000 + 3; i++) {
     const ok = f.reply({ modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: bigChunk } }] } });
     if (ok === false) { sawFalse = true; break; }
   }
@@ -659,4 +686,28 @@ test('AUDIO 32 kbps encoder handles hot multi-tone PCM, abrupt turnComplete deca
     bridge.destroy(); dec16.delete(); dec24.delete();
     await bridge.worker;
   }
+});
+
+test('a long reply that arrives faster than it plays is kept whole', async () => {
+  const bridge = new VoiceBridge({ readyState: 1, bufferedAmount: 0, send() {}, close() {} });
+  try {
+    const second = tone(24000, 24000).toString('base64');
+    for (let i = 0; i < 120; i++) { // Two minutes of speech in one burst.
+      assert.equal(bridge.enqueue({ modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: second } }] } }), true);
+    }
+  } finally { bridge.destroy(); await bridge.worker; }
+});
+
+test('speech already received still plays when the provider session ends mid-reply', async t => {
+  const f = await fixture(t);
+  const { ws, messages } = await f.socket();
+  const closed = once(ws, 'close');
+  f.reply({ modelTurn: { parts: [{ inlineData: {
+    mimeType: 'audio/pcm;rate=24000', data: tone(28800, 24000).toString('base64'),
+  } }] } });
+  f.fail();
+  const [code] = await closed;
+  assert.equal(code, 1011);
+  assert.ok(messages.filter(Buffer.isBuffer).length >= 20);
+  assert.ok(messages.some(message => message.type === 'tts' && message.state === 'stop'));
 });

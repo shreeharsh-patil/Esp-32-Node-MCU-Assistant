@@ -1,10 +1,12 @@
 import { CLOCK_TIMEZONES } from './clock.js';
+import { MODES, isQuietMode, parseModeCommand } from './modes.js';
 import OpusScript from 'opusscript';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const FRAME_SAMPLES = 1440; // 60 ms at the provider's 24 kHz output rate.
 const FRAME_MS = 60;
-const PLAYBACK_LEAD_MS = 480; // Eight compressed frames, within the ESP32's 20-frame queue.
+const PLAYBACK_LEAD_MS = 720; // Twelve compressed frames, within the ESP32's 30-frame queue.
+const PRIME_MS = 480; // Audio that is enough to start speaking without waiting longer.
 const STARTUP_WAIT_MS = 180; // Bound extra first-audio latency when the provider starts slowly.
 const FRAME_BYTES = FRAME_SAMPLES * 2;
 const OPUS_BITRATE_BPS = 32000; // ~240 B/frame: clean sibilants and music without crackle.
@@ -21,11 +23,13 @@ const TAIL_DECAY_THRESHOLD = 256; // Emit a decay tail only on abrupt mid-wave t
 const MAX_PACKET = OpusScript.MAX_PACKET_SIZE;
 const MAX_PCM_CHUNK = 65536;
 // Gemini may emit PCM faster than the 60 ms device playback cadence. Keep a
-// bounded ~22-second burst so a normal spoken reply is not cut off mid-sentence.
-const MAX_PENDING_BYTES = 1048576;
-const MAX_PENDING_EVENTS = 1024;
+// bounded ~3-minute burst: audio beyond this limit is lost mid-sentence.
+export const MAX_PENDING_BYTES = 8388608;
+export const MAX_PENDING_EVENTS = 8192;
 const TEXT_LIMIT = 400;
 const SPEAKING_TIMEOUT_MS = 12000;
+// Never stay muted if the provider omits the end of an aborted turn.
+const DISCARD_REPLY_TIMEOUT_MS = 10000;
 const NO_AUDIO_TIMEOUT_MS = 8000;
 
 export function softLimitSample(sample) {
@@ -35,12 +39,16 @@ export function softLimitSample(sample) {
   return Math.sign(sample) * (LIMITER_KNEE + LIMITER_HEADROOM * Math.tanh((abs - LIMITER_KNEE) / LIMITER_HEADROOM));
 }
 
+const QUIET_TRANSCRIPT_LIMIT = 160;
+const QUIET_TRANSCRIPT_GAP_MS = 6000;
+
 export function validHello(message) {
   const audio = message?.audio_params;
   return message?.type === 'hello' && message.version === 1 &&
     message.transport === 'websocket' && audio?.format === 'opus' &&
     audio.sample_rate === 16000 && audio.channels === 1 && audio.frame_duration === 60 &&
-    (message.timezone === undefined || CLOCK_TIMEZONES.includes(message.timezone));
+    (message.timezone === undefined || CLOCK_TIMEZONES.includes(message.timezone)) &&
+    (message.mode === undefined || MODES.includes(message.mode));
 }
 
 export class VoiceBridge {
@@ -66,6 +74,12 @@ export class VoiceBridge {
     this.pendingListenStart = false;
     this.speaking = false;
     this.playbackDrainUntil = 0;
+    this.providerTurnOpen = false;
+    this.discardReplyUntil = 0;
+    this.mode = MODES.includes(timing.mode) ? timing.mode : 'normal';
+    this.heard = ''; // What the user said recently, for mode commands only.
+    this.heardAt = 0;
+    this.quietDropped = false;
     this.closed = false;
     this.provider = null;
     this.nextAudioAt = 0;
@@ -254,6 +268,54 @@ export class VoiceBridge {
     this.wake?.();
   }
 
+  // Audio that the user has not heard yet.
+  get replying() {
+    return this.speaking || this.pendingBytes > 0 || this.pcm.length > 0 || this.now() < this.playbackDrainUntil;
+  }
+
+  get quiet() { return isQuietMode(this.mode); }
+
+  applyMode(mode) {
+    if (!MODES.includes(mode)) return false;
+    if (mode === this.mode) return true;
+    const wasQuiet = this.quiet;
+    if (!this.sendJson({ type: 'llm', emotion: 'mode:' + mode })) return false;
+    this.mode = mode;
+    if (this.quiet) {
+      this.cancelReply({ sendStop: true });
+      this.queue = [];
+      this.pendingBytes = 0;
+      this.inputTranscript = '';
+      this.quietDropped = false;
+    } else if (wasQuiet && this.quietDropped) {
+      // Part of this answer was already withheld; do not start mid-sentence.
+      this.discardReplyUntil = this.now() + DISCARD_REPLY_TIMEOUT_MS;
+      this.quietDropped = false;
+    }
+    return true;
+  }
+
+  // Requests from the model. Work mode ends only on the user's own words.
+  requestMode(mode) {
+    if (this.quiet && mode !== this.mode) return false;
+    return this.applyMode(mode);
+  }
+
+  hearModeCommand(text) {
+    const now = this.now();
+    if (now - this.heardAt > QUIET_TRANSCRIPT_GAP_MS) this.heard = '';
+    this.heardAt = now;
+    this.heard = (this.heard + text).slice(-QUIET_TRANSCRIPT_LIMIT);
+    const command = parseModeCommand(this.heard);
+    if (!command) return;
+    if (command.on) {
+      if (!this.quiet && this.applyMode(command.mode)) this.heard = '';
+    } else if (this.mode !== 'normal' && (!command.mode || command.mode === this.mode)) {
+      this.applyMode('normal');
+      this.heard = '';
+    }
+  }
+
   sendJson(value) {
     if (!this.closed && this.ws.readyState === 1) {
       this.ws.send(JSON.stringify(value));
@@ -299,6 +361,8 @@ export class VoiceBridge {
       const wasActive = this.listening || this.speaking;
       this.pendingListenStart = false;
       this.listening = false;
+      // The provider is still on the old turn; drop its remaining output.
+      if (this.providerTurnOpen) this.discardReplyUntil = this.now() + DISCARD_REPLY_TIMEOUT_MS;
       this.cancelReply({ sendStop: true, reason: 'abort' });
       if (wasActive) this.provider?.finishInput();
     }
@@ -322,6 +386,31 @@ export class VoiceBridge {
       const pcm = Buffer.from(part.inlineData.data, 'base64');
       if (!pcm.length || pcm.length > MAX_PCM_CHUNK || pcm.length % 2) throw new Error('Invalid provider PCM');
       replyEvents.push({ kind: 'audio', pcm, receivedAt: this.now() });
+    }
+    const turnEnded = Boolean(content.interrupted || content.turnComplete);
+    for (const event of inputEvents) this.hearModeCommand(event.text);
+    if (this.quiet) {
+      if (replyEvents.length) this.quietDropped = true;
+      if (turnEnded) {
+        this.heard = '';
+        this.quietDropped = false;
+        this.providerTurnOpen = false;
+        this.discardReplyUntil = 0;
+      }
+      return true;
+    }
+    if (this.now() < this.discardReplyUntil) {
+      if (turnEnded) {
+        this.discardReplyUntil = 0;
+        this.providerTurnOpen = false;
+      }
+      replyEvents.length = 0;
+      if (!inputEvents.length) return true;
+      content = {};
+    } else if (turnEnded) {
+      this.providerTurnOpen = false;
+    } else if (replyEvents.length) {
+      this.providerTurnOpen = true;
     }
     if (content.interrupted) {
       // Cancel immediately before draining queued stale audio, and release the
@@ -384,7 +473,7 @@ export class VoiceBridge {
         if (event.kind === 'complete' || event.kind === 'interrupted') { complete = true; break; }
         if (event.kind === 'audio') bytes += event.pcm.length;
       }
-      if (complete || bytes >= FRAME_BYTES * (PLAYBACK_LEAD_MS / FRAME_MS)) break;
+      if (complete || bytes >= FRAME_BYTES * (PRIME_MS / FRAME_MS)) break;
       await this.delay(Math.min(10, deadline - this.now()), generation);
     }
   }

@@ -28,6 +28,10 @@ public:
     uint32_t TxPeak() const { return tx_peak_.load(); }
     // PCM accepted by I2S, before safety gain. Not an acoustic measurement.
     uint32_t PlaybackRms() const;
+    // Loudest speaker block of the last ~100 ms, after gain; 0 when silent.
+    uint32_t EchoReferenceRms() const;
+    // Non-blocking read of one microphone block while capture is paused.
+    bool MonitorMic(uint32_t& rms);
     // Called by the board control task only while upstream playback is idle.
     bool DiagnosticTone(bool extended = false, bool loud = false);
     // Idle service only; bounded PCM stream with temporary high-speed UART and host ACK.
@@ -58,6 +62,10 @@ private:
     std::atomic<uint32_t> playback_rms_{0}, playback_at_ms_{0};
     std::array<int32_t, kChunk * 2> rx_words_{}, tx_words_{};
     std::array<float, kChunk> voice_samples_{};
+    static constexpr int kEchoBlocks = 12;
+    std::array<std::atomic<uint32_t>, kEchoBlocks> echo_history_{};
+    uint32_t echo_index_ = 0;  // Guarded by output_mutex_.
+    float monitor_dc_ = 0;     // Guarded by input_mutex_.
     float mic_dc_ = 0, speaker_previous_ = 0, speaker_filtered_ = 0;
     float speaker_gain_ = 2.0f;
     pocket::BiquadState voice_hpf_{};

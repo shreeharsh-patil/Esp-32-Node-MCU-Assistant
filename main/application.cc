@@ -1215,6 +1215,17 @@ void Application::AbortSpeaking(AbortReason reason) {
     }
 }
 
+void Application::InterruptReply() {
+    if (GetDeviceState() != kDeviceStateSpeaking) {
+        return;
+    }
+    AbortSpeaking(kAbortReasonNone);
+    audio_service_.ResetDecoder();
+    // The user is already mid-sentence and the microphone is running.
+    audio_service_.SkipNextWarmup();
+    SetListeningMode(GetDefaultListeningMode());
+}
+
 void Application::SetListeningMode(ListeningMode mode) {
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);

@@ -110,16 +110,23 @@ export function createBackend(config, providerFactory = openGemini, options = {}
     // ESP32. Give the active reply a short grace period, then reconnect.
     const renew = () => {
       if (closed || ws.readyState !== 1) return;
-      if (bridge && (bridge.speaking || bridge.pendingBytes || bridge.pcm.length ||
-        Date.now() < bridge.playbackDrainUntil)) {
+      if (bridge?.replying) {
         renewalTimer = setTimeout(renew, 250);
         return;
       }
       ws.close(1000, 'Session renewal');
     };
-    let renewalTimer = setTimeout(renew, runtime.seconds * 1000);
-    const renewalLimit = setTimeout(() => ws.close(1000, 'Session renewal'),
-      (runtime.seconds + 25) * 1000);
+    // Start looking for a pause early enough that a long reply can finish
+    // before the platform's 300-second limit.
+    const renewAfter = Math.min(runtime.seconds, 230);
+    let renewalTimer = setTimeout(renew, renewAfter * 1000);
+    const renewalLimit = setTimeout(() => ws.close(1000, 'Session renewal'), (renewAfter + 65) * 1000);
+    // Gemini may end its session while already received speech is still playing.
+    const closeAfterReply = () => {
+      if (closed || ws.readyState !== 1) return;
+      if (bridge?.replying) { setTimeout(closeAfterReply, 100).unref(); return; }
+      ws.close(1011, 'Voice provider unavailable');
+    };
     const helloDeadline = setTimeout(() => ws.close(1008, 'Client hello required'), 5000);
     let checkingDevice = false;
     let storageFailureLogged = false;
@@ -171,7 +178,7 @@ export function createBackend(config, providerFactory = openGemini, options = {}
           if (!validHello(hello)) throw new Error('Unsupported audio parameters');
           opening = true;
           clearTimeout(helloDeadline);
-          bridge = new VoiceBridge(ws);
+          bridge = new VoiceBridge(ws, { mode: hello.mode });
           let expired = false;
           const timer = setTimeout(() => { expired = true; providerAbort.abort(); ws.close(1011, 'Voice provider timeout'); }, 8000);
           try {
@@ -185,7 +192,8 @@ export function createBackend(config, providerFactory = openGemini, options = {}
                 if (closed || !bridge || bridge.closed || ws.readyState !== 1) return false;
                 try {
                   if (bridge.enqueue(content) === false) return false;
-                  journal?.observe(content);
+                  // Work mode hears the room only to catch "work mode off".
+                  if (!bridge.quiet) journal?.observe(content);
                   return true;
                 } catch (error) {
                   if (error?.message === 'Voice backpressure limit') {
@@ -197,8 +205,15 @@ export function createBackend(config, providerFactory = openGemini, options = {}
                   return false;
                 }
               },
-              () => ws.close(1011, 'Voice provider unavailable'),
+              () => {
+                if (bridge?.provider && bridge.replying && !bridge.closed) {
+                  console.warn('Voice provider ended during a reply; finishing received audio');
+                  try { bridge.enqueue({ turnComplete: true }); } catch {}
+                }
+                closeAfterReply();
+              },
               { signal: providerAbort.signal, memory, timezone: hello.timezone, store, deviceId: identity.id,
+                mode: bridge.mode, onMode: mode => bridge.requestMode(mode), isQuiet: () => bridge.quiet,
                 onEmotion: emotion => bridge.sendJson({ type: 'llm', emotion }) });
             if (closed || expired) { provider.close(); return; }
             bridge.provider = provider;

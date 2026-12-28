@@ -14,7 +14,23 @@ LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 static const char* TAG = "CompanionUI";
 using pocket::face::Mode;
 namespace {
+using pocket::face::Activity;
 uint64_t Now() { return esp_timer_get_time() / 1000; }
+constexpr struct {
+    const char* name;
+    Activity activity;
+    const char* caption;
+} kActivities[] = {{"normal", Activity::None, ""},
+                   {"work", Activity::Work, "Work mode"},
+                   {"study", Activity::Study, "Study time!"},
+                   {"music", Activity::Music, "Music mode"},
+                   {"sleep", Activity::Sleep, "Good night..."},
+                   {"workout", Activity::Workout, "Let's go!"},
+                   {"cooking", Activity::Cooking, "Chef mode"},
+                   {"party", Activity::Party, "Party time!"},
+                   {"chill", Activity::Chill, "Chill mode"},
+                   {"coffee", Activity::Coffee, "Coffee break"},
+                   {"gaming", Activity::Gaming, "Game on!"}};
 }  // namespace
 
 PocketDisplay::PocketDisplay(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel,
@@ -33,6 +49,7 @@ PocketDisplay::~PocketDisplay() {
         lv_timer_delete(animation_);
     if (display_)
         lv_display_remove_event_cb_with_user_data(display_, RefreshEvent, this);
+    costume_.reset();
     renderer_.reset();
     clock_renderer_.reset();
     scene_renderer_.reset();
@@ -67,6 +84,7 @@ void PocketDisplay::SetupUI() {
     lv_obj_clean(lv_display_get_layer_top(display_));
     lv_obj_clean(lv_display_get_layer_sys(display_));
     renderer_ = std::make_unique<pocket::face::Renderer>(screen);
+    costume_ = std::make_unique<pocket::face::CostumeRenderer>(renderer_->Root());
     caption_ = lv_label_create(screen);
     lv_obj_set_pos(caption_, 10, 185);
     lv_obj_set_size(caption_, 260, 49);
@@ -258,22 +276,44 @@ void PocketDisplay::Tick() {
         lv_obj_remove_flag(caption_, LV_OBJ_FLAG_HIDDEN);
     else
         lv_obj_add_flag(caption_, LV_OBJ_FLAG_HIDDEN);
-    renderer_->Draw(engine_.Step(now, mode, microphone, playback, compact));
-    uint32_t period = mode == Mode::Sleepy ? 100 : mode == Mode::Idle ? 66 : 33;
-    const uint32_t refresh = refresh_us_.load();
-    if (refresh > 80000) {
-        backoff_period_ms_ = std::max<uint32_t>(backoff_period_ms_, 100);
-        backoff_until_ = now + 2000;
-    } else if (refresh > 45000) {
-        backoff_period_ms_ = std::max<uint32_t>(backoff_period_ms_, 80);
-        backoff_until_ = now + 2000;
-    } else if (refresh > 28000) {
-        backoff_period_ms_ = std::max<uint32_t>(backoff_period_ms_, 66);
-        backoff_until_ = now + 2000;
-    } else if (now >= backoff_until_) {
-        backoff_period_ms_ = 0;
+    if (vibe_ != Activity::None) {
+        if (speaking) {
+            vibe_played_ = true;
+            vibe_at_ = now;
+        } else if (now - vibe_at_ > (vibe_played_ ? 1200 : 15000)) {
+            vibe_ = Activity::None;
+        }
     }
-    period = std::max<uint32_t>(period, backoff_period_ms_);
+    wardrobe_.Request(vibe_ != Activity::None ? vibe_ : activity_.load());
+    wardrobe_.Update(now);
+    pocket::face::CostumeInput costume;
+    costume.activity = wardrobe_.Worn();
+    costume.age_ms = wardrobe_.AgeMs();
+    costume.leaving = wardrobe_.Leaving();
+    costume.frame =
+        engine_.Step(now, mode, microphone, playback, compact, costume.activity, costume.age_ms);
+    // The soft rim around the eyes is hardly visible next to a costume, yet it
+    // is redrawn with every shape that touches it.
+    if (costume.activity != Activity::None)
+        costume.frame.glow = 0;
+    renderer_->Draw(costume.frame);
+    const float elapsed = costume_tick_ ? std::min<uint64_t>(now - costume_tick_, 200) / 220.0f : 1;
+    costume_tick_ = now;
+    caption_level_ = std::clamp(caption_level_ + (compact ? elapsed : -elapsed), 0.0f, 1.0f);
+    costume.caption = pocket::face::Ease(caption_level_);
+    costume.mode = mode;
+    costume.now = now;
+    costume.mic = engine_.MicEnvelope();
+    costume.voice = engine_.VoiceEnvelope();
+    costume_->Draw(costume);
+    // Hands-free listening never ends, so draw it calmly until somebody talks.
+    uint32_t period = mode == Mode::Sleepy                                      ? 100
+                      : engine_.Resting() || costume.activity != Activity::None ? 66
+                                                                                : 33;
+    // Leave the processor a gap after every frame, however long it took to draw.
+    // Average it so a single expensive frame does not slow the ones after it.
+    draw_ms_ += (refresh_us_.load() / 1000.0f - draw_ms_) * 0.2f;
+    period = std::clamp<uint32_t>(static_cast<uint32_t>(draw_ms_) + 15, period, 160);
     SetTimerPeriod(period);
 }
 
@@ -354,6 +394,10 @@ void PocketDisplay::SetChatMessage(const char* role, const char* content) {
     if (!lock)
         return;
     if (dialogue) {
+        // Work mode ignores conversation. Waiting for a reply that will not
+        // come would otherwise end in a false connection error.
+        if (activity_.load() == Activity::Work)
+            return;
         if (std::strcmp(role, "user") == 0 && content && content[0]) {
             clock_state_.UserText(content);
             UpdateClockMode();
@@ -419,11 +463,21 @@ void PocketDisplay::SetEmotion(const char* emotion) {
         ApplyWeather(emotion + 8, 25000);
         return;
     }
+    if (emotion && std::strncmp(emotion, "mode:", 5) == 0) {
+        ApplyActivity(emotion + 5, false);
+        return;
+    }
+    if (emotion && std::strncmp(emotion, "vibe:", 5) == 0) {
+        ApplyActivity(emotion + 5, true);
+        return;
+    }
     emotion_mode_ = Mode::Idle;
     if (emotion) {
         if (std::strcmp(emotion, "happy") == 0 || std::strcmp(emotion, "laughing") == 0 ||
-            std::strcmp(emotion, "loving") == 0 || std::strcmp(emotion, "funny") == 0)
+            std::strcmp(emotion, "funny") == 0)
             emotion_mode_ = Mode::Happy;
+        else if (std::strcmp(emotion, "loving") == 0)
+            emotion_mode_ = Mode::Loving;
         else if (std::strcmp(emotion, "confused") == 0)
             emotion_mode_ = Mode::Confused;
         else if (std::strcmp(emotion, "surprised") == 0)
@@ -436,6 +490,61 @@ void PocketDisplay::SetEmotion(const char* emotion) {
             emotion_mode_ = Mode::Sleepy;
     }
     emotion_until_ = Now() + 5500;
+}
+
+bool PocketDisplay::ApplyActivity(const char* name, bool vibe) {
+    for (const auto& choice : kActivities) {
+        if (std::strcmp(name, choice.name) != 0)
+            continue;
+        const uint64_t now = Now();
+        if (vibe) {
+            vibe_ = choice.activity;
+            vibe_played_ = false;
+            vibe_at_ = now;
+            return true;
+        }
+        const auto previous = activity_.exchange(choice.activity);
+        if (previous == choice.activity)
+            return true;
+        vibe_ = Activity::None;
+        if (scene_renderer_ && scene_renderer_->Active())
+            ApplyScene("clear", 0);
+        clock_state_.Face();
+        UpdateClockMode();
+        turn_pose_.Reset();
+        caption_until_ = 0;
+        if (previous == Activity::Work) {
+            const unsigned minutes = static_cast<unsigned>((now - activity_since_) / 60000);
+            char text[64];
+            if (minutes)
+                snprintf(text, sizeof(text), "Great work!\n%u min focused", minutes);
+            else
+                snprintf(text, sizeof(text), "Work mode off");
+            Caption(text, 4000);
+            emotion_mode_ = Mode::Happy;
+            emotion_until_ = now + 4000;
+        } else if (choice.caption[0]) {
+            Caption(choice.caption, 1500);
+        }
+        activity_since_ = now;
+        ESP_LOGI(TAG, "Costume mode: %s", choice.name);
+        return true;
+    }
+    ESP_LOGW(TAG, "Unknown costume mode: %s", name);
+    return false;
+}
+
+bool PocketDisplay::SetActivity(const char* name) {
+    DisplayLockGuard lock(this);
+    return lock && name && ApplyActivity(name, false);
+}
+
+const char* PocketDisplay::ActivityName() const {
+    const auto activity = activity_.load();
+    for (const auto& choice : kActivities)
+        if (choice.activity == activity)
+            return choice.name;
+    return "normal";
 }
 
 bool PocketDisplay::ApplyScene(const char* name, uint32_t duration_ms) {
@@ -636,7 +745,8 @@ bool PocketDisplay::PreviewExpression(const char* expression) {
                    {"curious", Mode::Curious},
                    {"shy", Mode::Shy},
                    {"surprised", Mode::Surprised},
-                   {"processing", Mode::Processing}};
+                   {"processing", Mode::Processing},
+                   {"loving", Mode::Loving}};
     for (const auto& choice : choices) {
         if (std::strcmp(expression, choice.name) == 0) {
             if (panel_test_active_)
@@ -683,7 +793,7 @@ void PocketDisplay::PrintUiDiagnostics() const {
              "UI ticks=%lu refreshes=%lu slow_ticks=%lu latest_refresh_us=%lu max_refresh_us=%lu; "
              "strip=%dB",
              ticks_.load(), refreshes_.load(), slow_ticks_.load(), refresh_us_.load(),
-             max_refresh_us_.load(), DISPLAY_WIDTH * 20 * 2);
+             max_refresh_us_.exchange(0), DISPLAY_WIDTH * 20 * 2);
 }
 
 void PocketDisplay::UpdateClockMode() {

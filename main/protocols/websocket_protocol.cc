@@ -222,6 +222,9 @@ std::string WebsocketProtocol::GetHelloMessage() {
         const auto zone = Board::GetInstance().GetTimeZone();
         if (!zone.empty())
             cJSON_AddStringToObject(root, "timezone", zone.c_str());
+        const auto mode = Board::GetInstance().GetSessionMode();
+        if (!mode.empty())
+            cJSON_AddStringToObject(root, "mode", mode.c_str());
     }
     cJSON* audio_params = cJSON_CreateObject();
     cJSON_AddStringToObject(audio_params, "format", "opus");

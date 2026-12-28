@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstring>
 #include "companion_text.h"
+#include "costume.h"
 #include "face_animation.h"
 
 using namespace pocket::face;
@@ -99,6 +100,34 @@ int main() {
             assert(Rect({eye.x - 7, eye.y - 7, eye.w + 14, eye.h + 14}).Inside());
             assert(eye.x > f.plate.x && eye.x + eye.w < f.plate.x + f.plate.w);
         }
+    }
+    // Every costume with every expression: inside the shape budget, eyes on screen.
+    static OpList shapes;
+    for (int costume = 0; costume < static_cast<int>(Activity::Count); ++costume) {
+        Engine dressed(9);
+        Wardrobe wardrobe;
+        for (uint64_t time = 0; time < 60000; time += 66) {
+            wardrobe.Request(time > 500 && time < 55000 ? static_cast<Activity>(costume)
+                                                        : Activity::None);
+            wardrobe.Update(time);
+            CostumeInput in;
+            in.mode = static_cast<Mode>((time / 2900) % static_cast<int>(Mode::Count));
+            in.activity = wardrobe.Worn();
+            in.age_ms = wardrobe.AgeMs();
+            in.leaving = wardrobe.Leaving();
+            in.caption = (time / 4100) % 2 ? 1.0f : 0.0f;
+            in.now = time;
+            in.frame = dressed.Step(time, in.mode, time % 6000 < 2500 ? 32768 : 0,
+                                    time % 3000 < 1800 ? 32768 : 0, in.caption > 0, in.activity,
+                                    in.age_ms);
+            in.mic = dressed.MicEnvelope();
+            in.voice = dressed.VoiceEnvelope();
+            for (const auto& eye : in.frame.eyes)
+                assert(eye.Inside(8));
+            Costume::Build(in, shapes);
+            assert(!shapes.overflow);
+        }
+        assert(wardrobe.Worn() == Activity::None);
     }
     char small[7];
     pocket::CopyUtf8(small, "hello\xe2\x82\xac");

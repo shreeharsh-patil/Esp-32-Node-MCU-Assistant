@@ -43,6 +43,17 @@ class PocketBoardTests(unittest.TestCase):
                             '-o', str(executable)], check=True)
             subprocess.run([str(executable)], check=True)
 
+    def test_native_voice_interrupt_ignores_echo(self):
+        compiler = shutil.which('g++')
+        if not compiler:
+            self.skipTest('native C++ compiler not installed')
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'barge-in-test.exe'
+            subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            '-I' + str(BOARD), str(ROOT / 'scripts/tests/pocket_barge_in_test.cpp'),
+                            '-o', str(executable)], check=True)
+            subprocess.run([str(executable)], check=True)
+
     def test_native_wifi_credentials_and_bounded_trials(self):
         compiler = shutil.which('g++')
         if not compiler:

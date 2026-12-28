@@ -91,6 +91,9 @@ public:
 
     void AbortSpeaking(AbortReason reason);
 
+    // Stop the current reply and resume automatic listening. Main task only.
+    void InterruptReply();
+
     /**
      * Toggle chat state (event-based, thread-safe)
      * Sends MAIN_EVENT_TOGGLE_CHAT to be handled in Run()

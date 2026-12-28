@@ -54,12 +54,12 @@ lv_obj_t* Line(lv_obj_t* parent, int width) {
     lv_obj_set_style_line_rounded(line, true, 0);
     return line;
 }
-void Curve(lv_obj_t* line, std::array<lv_point_precise_t, 9>& points, int width, int bend) {
+void Curve(lv_obj_t* line, std::array<lv_point_precise_t, 6>& points, int width, int bend) {
     bool changed = false;
-    for (int i = 0; i < 9; ++i) {
-        lv_point_precise_t point = {static_cast<lv_value_precise_t>(i * width / 8),
+    for (int i = 0; i < static_cast<int>(points.size()); ++i) {
+        lv_point_precise_t point = {static_cast<lv_value_precise_t>(i * width / 5),
                                     static_cast<lv_value_precise_t>(
-                                        std::lround(10 + bend * std::sin(i * 3.14159265f / 8)))};
+                                        std::lround(10 + bend * std::sin(i * 3.14159265f / 5)))};
         if (points[i].x != point.x || points[i].y != point.y)
             changed = true;
         points[i] = point;
@@ -106,7 +106,7 @@ Renderer::Renderer(lv_obj_t* screen) {
             layer = Shape(root_, kBlush);
     }
     smile_ = Line(root_, 4);
-    mouth_ = Shape(root_, 0x000000);
+    mouth_ = Shape(root_, 0x5c1f2e);
     lv_obj_set_style_border_color(mouth_, lv_color_hex(kEye), 0);
     lv_obj_set_style_border_width(mouth_, 3, 0);
     lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
@@ -132,8 +132,8 @@ void Renderer::Draw(const Frame& frame) {
         auto& eye = eyes_[i];
         const auto& rect = frame.eyes[i];
         for (int j = 0; j < 2; ++j) {
-            const uint8_t glow_opa =
-                static_cast<uint8_t>(frame.glow * frame.opacity / (j ? 255 : 510));
+            const uint8_t glow_opa = static_cast<uint8_t>(
+                frame.glow * frame.opacity / (j ? 255 : 510) * (255 - frame.happy_eyes) / 255);
             if (glow_opa == 0) {
                 SetHidden(eye.glow[j], true);
             } else {
@@ -181,7 +181,7 @@ void Renderer::Draw(const Frame& frame) {
             SetHidden(eye.smile, true);
         } else {
             SetHidden(eye.smile, false);
-            Curve(eye.smile, eye.points, rect.w, -9);
+            Curve(eye.smile, eye.points, rect.w, frame.eye_curve);
             lv_obj_set_pos(eye.smile, rect.x, rect.y + rect.h / 2 - 10);
             LineOpacity(eye.smile, happy_opa);
         }
@@ -218,7 +218,10 @@ void Renderer::Draw(const Frame& frame) {
         SetHidden(smile_, false);
         Curve(smile_, smile_points_, frame.smile_width, frame.smile_curve);
         lv_obj_set_pos(smile_, 140 + frame.head_x - frame.smile_width / 2, 147 + frame.head_y);
-        LineOpacity(smile_, smile_opa);
+        // Shade instead of blending: translucent rounded joints show as dots.
+        const lv_color_t shade = lv_color_hex(Shade(kEye, smile_opa));
+        if (!lv_color_eq(lv_obj_get_style_line_color(smile_, LV_PART_MAIN), shade))
+            lv_obj_set_style_line_color(smile_, shade, 0);
     }
     const uint8_t mouth_opa = static_cast<uint8_t>(frame.mouth_opacity * frame.opacity / 255);
     if (mouth_opa == 0) {

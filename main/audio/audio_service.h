@@ -40,7 +40,8 @@
 #define OPUS_FRAME_DURATION_MS 60
 #define MAX_ENCODE_TASKS_IN_QUEUE 2
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 2
-#define MAX_DECODE_PACKETS_IN_QUEUE (1200 / OPUS_FRAME_DURATION_MS)
+// Room for the burst that follows a short Wi-Fi stall; packets beyond it are lost.
+#define MAX_DECODE_PACKETS_IN_QUEUE (1800 / OPUS_FRAME_DURATION_MS)
 #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
 #define AUDIO_TESTING_MAX_DURATION_MS CONFIG_AUDIO_TEST_DURATION_MS
 #define MAX_TIMESTAMPS_IN_QUEUE 3
@@ -146,6 +147,8 @@ public:
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
+    // For a microphone that is already running: start capturing without delay.
+    void SkipNextWarmup() { skip_next_warmup_ = true; }
     void SetModelsList(srmodel_list_t* models_list);
     void PrintDiagnostics();
 
@@ -207,6 +210,7 @@ private:
 #endif
     std::atomic<bool> service_stopped_{true};
     std::atomic<bool> audio_input_need_warmup_{false};
+    std::atomic<bool> skip_next_warmup_{false};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;

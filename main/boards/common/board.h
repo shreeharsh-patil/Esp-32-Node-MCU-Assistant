@@ -79,6 +79,8 @@ public:
     virtual std::string GetCustomBackendUrl() const { return ""; }
     virtual std::string GetCustomBackendToken() const { return ""; }
     virtual std::string GetTimeZone() const { return ""; }
+    // Companion mode a custom backend must resume after a reconnect.
+    virtual std::string GetSessionMode() const { return ""; }
     virtual void SetNetworkEventCallback(NetworkEventCallback callback) { (void)callback; }
     virtual const char* GetNetworkStateIcon() = 0;
     virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging);

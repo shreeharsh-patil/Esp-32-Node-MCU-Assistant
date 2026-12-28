@@ -276,6 +276,7 @@ int PocketAudioCodec::WriteVoice(const int16_t* data, int samples, float output_
         tx_rms_.store(static_cast<uint32_t>(
             std::sqrt(static_cast<float>(tx_squares) / static_cast<float>(frames))));
         tx_peak_.store(tx_peak);
+        echo_history_[echo_index_++ % kEchoBlocks].store(tx_rms_.load());
         playback_at_ms_.store(done_ms);
         last_voice_write_ms_ = done_ms;
         done += frames;
@@ -363,6 +364,36 @@ uint32_t PocketAudioCodec::PlaybackRms() const {
     if (!playback_.load() || safe_volume_.load() == 0 || now - playback_at_ms_.load() > 100)
         return 0;
     return playback_rms_.load();
+}
+
+uint32_t PocketAudioCodec::EchoReferenceRms() const {
+    const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    if (!playback_.load() || now - playback_at_ms_.load() > 150)
+        return 0;
+    uint32_t loudest = 0;
+    for (const auto& block : echo_history_)
+        loudest = std::max(loudest, block.load());
+    return loudest;
+}
+
+bool PocketAudioCodec::MonitorMic(uint32_t& rms) {
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    if (!ready_ || diagnostic_capture_.load())
+        return false;
+    size_t bytes = 0;
+    // A zero timeout may report ESP_ERR_TIMEOUT alongside a partial block.
+    i2s_channel_read(rx_handle_, rx_words_.data(), sizeof(rx_words_), &bytes, 0);
+    const int frames = static_cast<int>(bytes / 8);
+    if (frames <= 0)
+        return false;
+    uint64_t squares = 0;
+    for (int i = 0; i < frames; ++i) {
+        const int64_t value = pocket::ConvertMic(rx_words_[i * 2], monitor_dc_, mic_gain_.load());
+        squares += value * value;
+    }
+    rms =
+        static_cast<uint32_t>(std::sqrt(static_cast<float>(squares) / static_cast<float>(frames)));
+    return true;
 }
 
 bool PocketAudioCodec::DiagnosticTone(bool extended, bool loud) {

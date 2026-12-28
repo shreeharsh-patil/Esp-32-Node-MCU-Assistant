@@ -4,6 +4,7 @@ import { randomInt, createHash } from 'node:crypto';
 import { searchWeb } from './search.js';
 import { getWeather, formatWeatherDisplaySpec, lookupWikipedia, calculate, convertCurrency } from './free_tools.js';
 import { searchWithGemini, submitTask, checkTask, generateDrawing } from './interactions_agent.js';
+import { MODES, isQuietMode, modeInstructions } from './modes.js';
 import { MUSIC_STYLES, generateFreeMusic, pcmChunksToServerContent } from './free_music.js';
 
 const searchTool = {
@@ -95,6 +96,16 @@ const emotionTool = {
       },
     },
     required: ['emotion'],
+  },
+};
+
+const modeTool = {
+  name: 'set_mode',
+  description: 'Put the device in a companion mode with a matching animated costume, or back to normal. Use when the user starts or finishes working, studying, listening to songs, sleeping, exercising, cooking, partying, relaxing, having coffee, or gaming.',
+  parameters: {
+    type: 'OBJECT',
+    properties: { mode: { type: 'STRING', description: `One of: ${MODES.join(', ')}` } },
+    required: ['mode'],
   },
 };
 
@@ -320,13 +331,16 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
   signal?.addEventListener('abort', cancelled, { once: true });
   const hasStorageTools = Boolean(options.store && options.deviceId);
   const hasEmotionTool = typeof options.onEmotion === 'function';
+  const hasModeTool = typeof options.onMode === 'function';
   const hasMusicTool = typeof onMessage === 'function';
   const handleTools = async calls => {
     let musicPlayed = false;
     const responses = await Promise.all(calls.map(async (call, index) => {
       const startedAt = Date.now();
       let response = { error: 'Unsupported tool' };
-      if (index >= 4) response = { error: 'At most four tools can run in one request. Please request fewer tools.' };
+      if (options.isQuiet?.()) {
+        response = { error: 'Work mode is on. Stay silent until the user turns it off.' };
+      } else if (index >= 4) response = { error: 'At most four tools can run in one request. Please request fewer tools.' };
       else if (call.name === timeTool.name) {
         response = currentClockTime(options.timezone);
       } else if (call.name === searchTool.name) {
@@ -411,6 +425,15 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
               : { displayed: true, emotion };
           } catch { response = { displayed: false, error: 'Could not update the display emotion.' }; }
         }
+      } else if (hasModeTool && call.name === modeTool.name) {
+        const mode = String(call.args?.mode || '').trim().toLowerCase();
+        if (!MODES.includes(mode)) {
+          response = { displayed: false, error: `Unsupported mode. Choose one of: ${MODES.join(', ')}.` };
+        } else {
+          response = options.onMode(mode)
+            ? { displayed: true, mode, ...(isQuietMode(mode) ? { instruction: 'Say nothing now.' } : {}) }
+            : { displayed: false, error: 'Device display connection is not ready.' };
+        }
       } else if (hasEmotionTool && call.name === sceneTool.name) {
         const scene = String(call.args?.scene || '').trim().toLowerCase();
         if (!ALLOWED_SCENES.includes(scene)) {
@@ -451,6 +474,8 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
               if (!track || track.error || !Array.isArray(track.chunks) || !track.chunks.length) {
                 response = { played: false, error: track?.error || 'Could not generate music right now.' };
               } else {
+                // Headphones on while the tune plays; the device removes them after.
+                if (hasEmotionTool) { try { options.onEmotion('vibe:music'); } catch {} }
                 const events = pcmChunksToServerContent(track.chunks);
                 let sentOk = true;
                 for (const serverContent of events) {
@@ -501,6 +526,7 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
     calculateTool,
     currencyTool,
     ...(hasEmotionTool ? [emotionTool, sceneTool, drawImageTool] : []),
+    ...(hasModeTool ? [modeTool] : []),
     ...(hasMusicTool ? [playMusicTool] : []),
     ...(hasStorageTools ? [saveNoteTool, listNotesTool, deleteNoteTool, setReminderTool, listRemindersTool, completeReminderTool] : []),
   ];
@@ -516,7 +542,8 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
     model: config.model,
     config: {
       responseModalities: [Modality.AUDIO],
-      systemInstruction: instructionsWithMemory(config.instructions, options.memory) + clockInstructions(options.timezone),
+      systemInstruction: instructionsWithMemory(config.instructions, options.memory) + clockInstructions(options.timezone) +
+        (hasModeTool ? modeInstructions(options.mode) : ''),
       tools,
       speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: config.voice } } },
       inputAudioTranscription: {},

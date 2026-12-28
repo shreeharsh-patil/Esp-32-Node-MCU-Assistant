@@ -20,6 +20,7 @@ public:
             lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
     }
     void Destroy();
+    lv_obj_t* Root() const { return root_; }
 
 private:
     lv_obj_t* root_ = nullptr;
@@ -31,13 +32,13 @@ private:
         lv_obj_t* highlight = nullptr;
         lv_obj_t* sparkle = nullptr;
         lv_obj_t* smile = nullptr;
-        std::array<lv_point_precise_t, 9> points{};
+        std::array<lv_point_precise_t, 6> points{};
     };
     std::array<Eye, 2> eyes_{};
     std::array<std::array<lv_obj_t*, 5>, 2> cheeks_{};
     lv_obj_t* mouth_ = nullptr;
     lv_obj_t* smile_ = nullptr;
-    std::array<lv_point_precise_t, 9> smile_points_{};
+    std::array<lv_point_precise_t, 6> smile_points_{};
     std::array<lv_obj_t*, 3> dots_{}, colors_{};
     Frame previous_{};
     bool drawn_ = false, color_test_ = false;
