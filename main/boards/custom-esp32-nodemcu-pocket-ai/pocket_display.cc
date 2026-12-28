@@ -387,6 +387,10 @@ void PocketDisplay::SetEmotion(const char* emotion) {
         ApplyScene(emotion + 6, 20000);
         return;
     }
+    if (emotion && std::strncmp(emotion, "draw:", 5) == 0) {
+        ApplyDrawing(emotion + 5, 25000);
+        return;
+    }
     emotion_mode_ = Mode::Idle;
     if (emotion) {
         if (std::strcmp(emotion, "happy") == 0 || std::strcmp(emotion, "laughing") == 0 ||
@@ -447,6 +451,36 @@ bool PocketDisplay::ShowScene(const char* name, uint32_t duration_ms) {
     if (!lock)
         return false;
     return ApplyScene(name, duration_ms);
+}
+
+bool PocketDisplay::ApplyDrawing(const char* spec, uint32_t duration_ms) {
+    if (!scene_renderer_ || !renderer_ || !clock_renderer_ || !spec)
+        return false;
+    if (panel_test_active_)
+        EndPanelTest();
+    color_test_ = false;
+    renderer_->ColorTest(false);
+    clock_state_.Face();
+    const uint64_t now = Now();
+    if (!scene_renderer_->ShowDrawing(spec, now)) {
+        ESP_LOGW(TAG, "Invalid drawing spec");
+        return false;
+    }
+    renderer_->Visible(false);
+    clock_renderer_->Visible(false);
+    lv_obj_add_flag(caption_, LV_OBJ_FLAG_HIDDEN);
+    scene_until_ = now + duration_ms;
+    ESP_LOGI(TAG, "Drawing active: %u shapes for %lums",
+             static_cast<unsigned>(scene_renderer_->DrawingOps()),
+             static_cast<unsigned long>(duration_ms));
+    return true;
+}
+
+bool PocketDisplay::ShowDrawing(const char* spec, uint32_t duration_ms) {
+    DisplayLockGuard lock(this);
+    if (!lock)
+        return false;
+    return ApplyDrawing(spec, duration_ms);
 }
 void PocketDisplay::SetTheme(Theme* theme) {
     DisplayLockGuard lock(this);

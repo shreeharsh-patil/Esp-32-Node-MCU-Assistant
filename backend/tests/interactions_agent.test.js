@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readConfig } from '../src/config.js';
 import { openGemini } from '../src/gemini.js';
-import { searchWithGemini, submitTask, checkTask } from '../src/interactions_agent.js';
+import { searchWithGemini, submitTask, checkTask, sanitizeDrawingSpec, generateDrawing } from '../src/interactions_agent.js';
 
 test('config validates optional AGENT_BASE_URL and GEMINI_TOOL_MODEL', () => {
   const cfg = readConfig({
@@ -151,5 +151,48 @@ test('Gemini Live wires search_with_gemini, submit_task, and check_task', async 
   assert.equal(responses[0].functionResponses[0].response.answer, 'Result for gold price Pune');
   assert.equal(responses[0].functionResponses[1].response.taskId, 'ix:t1');
   assert.equal(responses[0].functionResponses[2].response.output, 'Done!');
+  provider.close();
+});
+
+test('sanitizeDrawingSpec validates, clamps, strips markdown, and bounds ops', () => {
+  const raw = '```text\n#0B1224|c,140,120,50,FFD147;r,999,-200,80,40,112233,8,80;bad,op;t,140,40,100,100,180,100,ff4422;l,10,200,270,200,5,ffffff;e,140,120,40,20,00ff88\n```';
+  const parsed = sanitizeDrawingSpec(raw);
+  assert.ok(parsed);
+  assert.equal(parsed.count, 5);
+  assert.match(parsed.spec, /^draw:0b1224\|c,140,120,50,ffd147;r,340,-60,80,40,112233,8,80;t,140,40,100,100,180,100,ff4422;l,10,200,270,200,5,ffffff;e,140,120,40,20,00ff88$/);
+  assert.equal(sanitizeDrawingSpec('not a drawing'), null);
+  assert.equal(sanitizeDrawingSpec('000000|bad,1,2'), null);
+});
+
+test('generateDrawing and draw_image tool send compact draw spec without echoing spec to Live', async () => {
+  const mockAi = {
+    interactions: {
+      create: async params => {
+        assert.equal(params.model, 'gemini-helium');
+        return { output_text: '0b1224|c,140,120,45,ffaa00;t,140,30,110,90,170,90,ff3333' };
+      },
+    },
+  };
+  const drawing = await generateDrawing(mockAi, 'a rocket');
+  assert.equal(drawing.shapes, 2);
+  assert.match(drawing.spec, /^draw:0b1224\|/);
+
+  const sent = [];
+  const toolResponses = [];
+  let callbacks;
+  const provider = await openGemini(readConfig({ GEMINI_API_KEYS: 'k1' }), () => {}, () => {}, {
+    onEmotion: payload => sent.push(payload),
+    drawImage: async (_ai, prompt) => ({ source: 'Gemini Vector Art', prompt, shapes: 2, spec: 'draw:0b1224|c,140,120,45,ffaa00' }),
+    createClient: () => ({ live: { connect: async options => {
+      callbacks = options.callbacks;
+      assert.ok(options.config.tools[0].functionDeclarations.some(d => d.name === 'draw_image'));
+      return { sendToolResponse: value => toolResponses.push(value), sendRealtimeInput() {}, close() {} };
+    } } }),
+  });
+  callbacks.onmessage({ toolCall: { functionCalls: [{ id: 'd1', name: 'draw_image', args: { prompt: 'cute cat' } }] } });
+  for (let i = 0; i < 40 && !toolResponses.length; i++) await new Promise(done => setTimeout(done, 10));
+  assert.deepEqual(sent, ['draw:0b1224|c,140,120,45,ffaa00']);
+  assert.equal(toolResponses[0].functionResponses[0].response.displayed, true);
+  assert.equal(toolResponses[0].functionResponses[0].response.spec, undefined);
   provider.close();
 });

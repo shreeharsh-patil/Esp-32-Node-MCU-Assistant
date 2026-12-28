@@ -343,6 +343,133 @@ void DrawRainbow(lv_layer_t* layer, const lv_area_t& b, uint32_t frame) {
     FillCircle(layer, b.x1 + 204 - sway, b.y1 + 202, 22, 0xe4edff);
 }
 
+void DrawTriangle(lv_layer_t* layer, int x1, int y1, int x2, int y2, int x3, int y3, uint32_t color,
+                  lv_opa_t opa) {
+    // Sort vertices by y ascending for simple scanline fill using clipped FillRect strips.
+    if (y1 > y2) {
+        std::swap(x1, x2);
+        std::swap(y1, y2);
+    }
+    if (y2 > y3) {
+        std::swap(x2, x3);
+        std::swap(y2, y3);
+    }
+    if (y1 > y2) {
+        std::swap(x1, x2);
+        std::swap(y1, y2);
+    }
+    if (y1 == y3)
+        return;
+    const int min_y = std::max(y1, layer->_clip_area.y1);
+    const int max_y = std::min(y3, layer->_clip_area.y2);
+    for (int y = min_y; y <= max_y; ++y) {
+        const bool upper = y < y2 || y1 == y2;
+        const int xa = x1 + ((x3 - x1) * (y - y1)) / (y3 - y1);
+        int xb = xa;
+        if (upper && y2 != y1)
+            xb = x1 + ((x2 - x1) * (y - y1)) / (y2 - y1);
+        else if (!upper && y3 != y2)
+            xb = x2 + ((x3 - x2) * (y - y2)) / (y3 - y2);
+        if (xa <= xb)
+            FillRect(layer, xa, y, xb, y, color, opa);
+        else
+            FillRect(layer, xb, y, xa, y, color, opa);
+    }
+}
+
+void DrawLineThick(lv_layer_t* layer, int x1, int y1, int x2, int y2, int w, uint32_t color,
+                   lv_opa_t opa) {
+    const int r = std::max(1, w / 2);
+    const int dx = x2 - x1;
+    const int dy = y2 - y1;
+    const int steps = std::clamp(std::max(std::abs(dx), std::abs(dy)) / std::max(1, r), 1, 60);
+    for (int i = 0; i <= steps; ++i) {
+        const int px = x1 + (dx * i) / steps;
+        const int py = y1 + (dy * i) / steps;
+        FillCircle(layer, px, py, r, color, opa);
+    }
+}
+
+void DrawVector(lv_layer_t* layer, const lv_area_t& b,
+                const std::array<DrawOp, SceneRenderer::kMaxDrawOps>& ops, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto& op = ops[i];
+        switch (op.kind) {
+            case DrawKind::Circle:
+                FillCircle(layer, b.x1 + op.a, b.y1 + op.b, op.c, op.color, op.opa);
+                break;
+            case DrawKind::Rect:
+                FillRect(layer, b.x1 + op.a, b.y1 + op.b, b.x1 + op.a + op.c - 1,
+                         b.y1 + op.b + op.d - 1, op.color, op.opa, op.e);
+                break;
+            case DrawKind::Ellipse:
+                FillRect(layer, b.x1 + op.a - op.c, b.y1 + op.b - op.d, b.x1 + op.a + op.c,
+                         b.y1 + op.b + op.d, op.color, op.opa, LV_RADIUS_CIRCLE);
+                break;
+            case DrawKind::Triangle:
+                DrawTriangle(layer, b.x1 + op.a, b.y1 + op.b, b.x1 + op.c, b.y1 + op.d, b.x1 + op.e,
+                             b.y1 + op.f, op.color, op.opa);
+                break;
+            case DrawKind::Line:
+                DrawLineThick(layer, b.x1 + op.a, b.y1 + op.b, b.x1 + op.c, b.y1 + op.d, op.e,
+                              op.color, op.opa);
+                break;
+        }
+    }
+}
+
+bool ParseInt(const char*& p, int& out) {
+    while (*p == ' ')
+        ++p;
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        ++p;
+    }
+    if (*p < '0' || *p > '9')
+        return false;
+    int val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (val < 10000)
+            val = val * 10 + (*p - '0');
+        ++p;
+    }
+    out = neg ? -val : val;
+    return true;
+}
+
+bool ExpectComma(const char*& p) {
+    if (*p != ',')
+        return false;
+    ++p;
+    return true;
+}
+
+bool ParseHexColor(const char*& p, uint32_t& out) {
+    if (*p == '#')
+        ++p;
+    uint32_t val = 0;
+    for (int i = 0; i < 6; ++i) {
+        const char ch = *p++;
+        val <<= 4;
+        if (ch >= '0' && ch <= '9')
+            val |= static_cast<uint32_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f')
+            val |= static_cast<uint32_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F')
+            val |= static_cast<uint32_t>(ch - 'A' + 10);
+        else
+            return false;
+    }
+    out = val;
+    return true;
+}
+
+lv_opa_t PercentToOpa(int pct) {
+    const int clamped = std::clamp(pct, 10, 100);
+    return static_cast<lv_opa_t>((clamped * 255) / 100);
+}
+
 }  // namespace
 
 Scene ParseSceneName(const char* name) {
@@ -406,6 +533,8 @@ const char* SceneName(Scene scene) {
             return "ocean";
         case Scene::Rainbow:
             return "rainbow";
+        case Scene::Drawing:
+            return "drawing";
         default:
             return "none";
     }
@@ -442,14 +571,124 @@ void SceneRenderer::Show(Scene scene, uint64_t now_ms) {
     lv_obj_invalidate(root_);
 }
 
+bool SceneRenderer::ShowDrawing(const char* spec, uint64_t now_ms) {
+    if (!spec || !spec[0])
+        return false;
+    const char* p = spec;
+    uint32_t bg = 0x0b1224;
+    if (!ParseHexColor(p, bg) || *p != '|')
+        return false;
+    ++p;
+    size_t count = 0;
+    while (*p && count < kMaxDrawOps) {
+        while (*p == ';' || *p == ' ')
+            ++p;
+        if (!*p)
+            break;
+        const char kind = *p++;
+        DrawOp op{};
+        op.opa = LV_OPA_COVER;
+        bool ok = false;
+        int v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, opt = 0;
+        if (kind == 'c' || kind == 'C') {
+            ok = ExpectComma(p) && ParseInt(p, v1) && ExpectComma(p) && ParseInt(p, v2) &&
+                 ExpectComma(p) && ParseInt(p, v3) && ExpectComma(p) && ParseHexColor(p, op.color);
+            if (ok) {
+                op.kind = DrawKind::Circle;
+                op.a = static_cast<int16_t>(std::clamp(v1, -60, kWidth + 60));
+                op.b = static_cast<int16_t>(std::clamp(v2, -60, kHeight + 60));
+                op.c = static_cast<int16_t>(std::clamp(v3, 1, 160));
+                if (*p == ',' && ParseInt(++p, opt))
+                    op.opa = PercentToOpa(opt);
+            }
+        } else if (kind == 'r' || kind == 'R') {
+            ok = ExpectComma(p) && ParseInt(p, v1) && ExpectComma(p) && ParseInt(p, v2) &&
+                 ExpectComma(p) && ParseInt(p, v3) && ExpectComma(p) && ParseInt(p, v4) &&
+                 ExpectComma(p) && ParseHexColor(p, op.color);
+            if (ok) {
+                op.kind = DrawKind::Rect;
+                op.a = static_cast<int16_t>(std::clamp(v1, -60, kWidth + 60));
+                op.b = static_cast<int16_t>(std::clamp(v2, -60, kHeight + 60));
+                op.c = static_cast<int16_t>(std::clamp(v3, 1, kWidth + 120));
+                op.d = static_cast<int16_t>(std::clamp(v4, 1, kHeight + 120));
+                op.e = 0;
+                if (*p == ',' && ParseInt(++p, opt)) {
+                    op.e = static_cast<int16_t>(std::clamp(opt, 0, 120));
+                    if (*p == ',' && ParseInt(++p, opt))
+                        op.opa = PercentToOpa(opt);
+                }
+            }
+        } else if (kind == 'e' || kind == 'E') {
+            ok = ExpectComma(p) && ParseInt(p, v1) && ExpectComma(p) && ParseInt(p, v2) &&
+                 ExpectComma(p) && ParseInt(p, v3) && ExpectComma(p) && ParseInt(p, v4) &&
+                 ExpectComma(p) && ParseHexColor(p, op.color);
+            if (ok) {
+                op.kind = DrawKind::Ellipse;
+                op.a = static_cast<int16_t>(std::clamp(v1, -60, kWidth + 60));
+                op.b = static_cast<int16_t>(std::clamp(v2, -60, kHeight + 60));
+                op.c = static_cast<int16_t>(std::clamp(v3, 1, 160));
+                op.d = static_cast<int16_t>(std::clamp(v4, 1, 140));
+                if (*p == ',' && ParseInt(++p, opt))
+                    op.opa = PercentToOpa(opt);
+            }
+        } else if (kind == 't' || kind == 'T') {
+            ok = ExpectComma(p) && ParseInt(p, v1) && ExpectComma(p) && ParseInt(p, v2) &&
+                 ExpectComma(p) && ParseInt(p, v3) && ExpectComma(p) && ParseInt(p, v4) &&
+                 ExpectComma(p) && ParseInt(p, v5) && ExpectComma(p) && ParseInt(p, v6) &&
+                 ExpectComma(p) && ParseHexColor(p, op.color);
+            if (ok) {
+                op.kind = DrawKind::Triangle;
+                op.a = static_cast<int16_t>(std::clamp(v1, -60, kWidth + 60));
+                op.b = static_cast<int16_t>(std::clamp(v2, -60, kHeight + 60));
+                op.c = static_cast<int16_t>(std::clamp(v3, -60, kWidth + 60));
+                op.d = static_cast<int16_t>(std::clamp(v4, -60, kHeight + 60));
+                op.e = static_cast<int16_t>(std::clamp(v5, -60, kWidth + 60));
+                op.f = static_cast<int16_t>(std::clamp(v6, -60, kHeight + 60));
+                if (*p == ',' && ParseInt(++p, opt))
+                    op.opa = PercentToOpa(opt);
+            }
+        } else if (kind == 'l' || kind == 'L') {
+            ok = ExpectComma(p) && ParseInt(p, v1) && ExpectComma(p) && ParseInt(p, v2) &&
+                 ExpectComma(p) && ParseInt(p, v3) && ExpectComma(p) && ParseInt(p, v4) &&
+                 ExpectComma(p) && ParseInt(p, v5) && ExpectComma(p) && ParseHexColor(p, op.color);
+            if (ok) {
+                op.kind = DrawKind::Line;
+                op.a = static_cast<int16_t>(std::clamp(v1, -60, kWidth + 60));
+                op.b = static_cast<int16_t>(std::clamp(v2, -60, kHeight + 60));
+                op.c = static_cast<int16_t>(std::clamp(v3, -60, kWidth + 60));
+                op.d = static_cast<int16_t>(std::clamp(v4, -60, kHeight + 60));
+                op.e = static_cast<int16_t>(std::clamp(v5, 1, 24));
+                if (*p == ',' && ParseInt(++p, opt))
+                    op.opa = PercentToOpa(opt);
+            }
+        }
+        if (ok)
+            ops_[count++] = op;
+        while (*p && *p != ';')
+            ++p;
+    }
+    if (!count)
+        return false;
+    draw_bg_ = bg;
+    op_count_ = count;
+    scene_ = Scene::Drawing;
+    started_ms_ = now_ms;
+    frame_ = 0;
+    lv_obj_set_style_bg_color(root_, lv_color_hex(draw_bg_), 0);
+    lv_obj_remove_flag(root_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(root_);
+    return true;
+}
+
 void SceneRenderer::Hide() {
     scene_ = Scene::None;
+    op_count_ = 0;
     if (root_)
         lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
 }
 
 void SceneRenderer::Update(uint64_t now_ms) {
-    if (scene_ == Scene::None)
+    if (scene_ == Scene::None || scene_ == Scene::Drawing)
         return;
     const uint32_t next_frame = static_cast<uint32_t>((now_ms - started_ms_) / 80);  // ~12.5 fps
     if (next_frame == frame_)
@@ -502,6 +741,9 @@ void SceneRenderer::Draw(lv_event_t* event) {
             break;
         case Scene::Rainbow:
             DrawRainbow(layer, b, self->frame_);
+            break;
+        case Scene::Drawing:
+            DrawVector(layer, b, self->ops_, self->op_count_);
             break;
         default:
             break;

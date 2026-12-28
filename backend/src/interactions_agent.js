@@ -244,3 +244,150 @@ export async function checkTask(taskId, options = {}) {
 
   return { error: 'Task ID must start with "ix:" or "agent:".' };
 }
+
+const DEFAULT_DRAW_MODEL = 'gemini-helium';
+const DRAW_TIMEOUT_MS = 15000;
+const MAX_DRAW_OPS = 64;
+const MAX_DRAW_SPEC_CHARS = 1900;
+const HEX6 = /^#?([0-9a-fA-F]{6})$/;
+
+const clampInt = (raw, lo, hi) => {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return null;
+  return Math.max(lo, Math.min(hi, n));
+};
+
+const normHex = raw => {
+  const m = HEX6.exec(String(raw || '').trim());
+  return m ? m[1].toLowerCase() : null;
+};
+
+export function sanitizeDrawingSpec(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+  // Strip optional markdown fences or stray prefix/whitespace.
+  let cleaned = rawText
+    .replace(/```[a-z]*\s*/gi, '')
+    .replace(/```/g, '')
+    .replace(/^\s*draw:\s*/i, '')
+    .trim();
+  const bar = cleaned.indexOf('|');
+  if (bar < 0) return null;
+  const bg = normHex(cleaned.slice(0, bar));
+  if (!bg) return null;
+  const opsRaw = cleaned.slice(bar + 1).split(';');
+  const ops = [];
+  for (const rawOp of opsRaw) {
+    if (ops.length >= MAX_DRAW_OPS) break;
+    const parts = rawOp.trim().split(',').map(s => s.trim());
+    if (!parts.length) continue;
+    const kind = parts[0].toLowerCase();
+    let encoded = null;
+    if (kind === 'c' && parts.length >= 5) {
+      const x = clampInt(parts[1], -60, 340);
+      const y = clampInt(parts[2], -60, 300);
+      const r = clampInt(parts[3], 1, 160);
+      const col = normHex(parts[4]);
+      const opa = parts[5] !== undefined ? clampInt(parts[5], 10, 100) : null;
+      if (x !== null && y !== null && r !== null && col) {
+        encoded = `c,${x},${y},${r},${col}${opa !== null && opa < 100 ? `,${opa}` : ''}`;
+      }
+    } else if (kind === 'r' && parts.length >= 6) {
+      const x = clampInt(parts[1], -60, 340);
+      const y = clampInt(parts[2], -60, 300);
+      const w = clampInt(parts[3], 1, 400);
+      const h = clampInt(parts[4], 1, 360);
+      const col = normHex(parts[5]);
+      const rad = parts[6] !== undefined ? clampInt(parts[6], 0, 120) : null;
+      const opa = parts[7] !== undefined ? clampInt(parts[7], 10, 100) : null;
+      if (x !== null && y !== null && w !== null && h !== null && col) {
+        if (opa !== null && opa < 100) encoded = `r,${x},${y},${w},${h},${col},${rad ?? 0},${opa}`;
+        else if (rad !== null && rad > 0) encoded = `r,${x},${y},${w},${h},${col},${rad}`;
+        else encoded = `r,${x},${y},${w},${h},${col}`;
+      }
+    } else if (kind === 'e' && parts.length >= 6) {
+      const x = clampInt(parts[1], -60, 340);
+      const y = clampInt(parts[2], -60, 300);
+      const rx = clampInt(parts[3], 1, 160);
+      const ry = clampInt(parts[4], 1, 140);
+      const col = normHex(parts[5]);
+      const opa = parts[6] !== undefined ? clampInt(parts[6], 10, 100) : null;
+      if (x !== null && y !== null && rx !== null && ry !== null && col) {
+        encoded = `e,${x},${y},${rx},${ry},${col}${opa !== null && opa < 100 ? `,${opa}` : ''}`;
+      }
+    } else if (kind === 't' && parts.length >= 8) {
+      const coords = [
+        clampInt(parts[1], -60, 340), clampInt(parts[2], -60, 300),
+        clampInt(parts[3], -60, 340), clampInt(parts[4], -60, 300),
+        clampInt(parts[5], -60, 340), clampInt(parts[6], -60, 300),
+      ];
+      const col = normHex(parts[7]);
+      const opa = parts[8] !== undefined ? clampInt(parts[8], 10, 100) : null;
+      if (coords.every(v => v !== null) && col) {
+        encoded = `t,${coords.join(',')},${col}${opa !== null && opa < 100 ? `,${opa}` : ''}`;
+      }
+    } else if (kind === 'l' && parts.length >= 7) {
+      const x1 = clampInt(parts[1], -60, 340);
+      const y1 = clampInt(parts[2], -60, 300);
+      const x2 = clampInt(parts[3], -60, 340);
+      const y2 = clampInt(parts[4], -60, 300);
+      const w = clampInt(parts[5], 1, 24);
+      const col = normHex(parts[6]);
+      const opa = parts[7] !== undefined ? clampInt(parts[7], 10, 100) : null;
+      if (x1 !== null && y1 !== null && x2 !== null && y2 !== null && w !== null && col) {
+        encoded = `l,${x1},${y1},${x2},${y2},${w},${col}${opa !== null && opa < 100 ? `,${opa}` : ''}`;
+      }
+    }
+    if (encoded) {
+      const candidate = `draw:${bg}|${ops.concat(encoded).join(';')}`;
+      if (candidate.length > MAX_DRAW_SPEC_CHARS) break;
+      ops.push(encoded);
+    }
+  }
+  if (!ops.length) return null;
+  return { spec: `draw:${bg}|${ops.join(';')}`, count: ops.length };
+}
+
+export async function generateDrawing(ai, prompt, options = {}) {
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.trim().length > 200) {
+    return { error: 'Drawing prompt must be 1–200 characters.' };
+  }
+  if (!ai?.interactions?.create) {
+    return { error: 'AI drawing is unavailable in this environment.' };
+  }
+  const model = options.model || DEFAULT_DRAW_MODEL;
+  try {
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model,
+        input: `Draw on a 280x240 screen: ${prompt.trim()}`,
+        store: false,
+        system_instruction:
+          'You are a compact vector illustrator for a 280x240 color TFT display. Reply with ONLY ONE LINE in this exact format and NO prose, NO markdown, NO code fences:\n' +
+          '<bg_rrggbb>|<op>;<op>;...\n' +
+          'Primitives (all coords integers within x=0..280, y=0..240; colors lowercase 6-digit hex without #; optional trailing opa 10..100):\n' +
+          '- c,cx,cy,r,rrggbb[,opa] (circle)\n' +
+          '- r,x,y,w,h,rrggbb[,radius[,opa]] (rounded rect)\n' +
+          '- e,cx,cy,rx,ry,rrggbb[,opa] (ellipse)\n' +
+          '- t,x1,y1,x2,y2,x3,y3,rrggbb[,opa] (filled triangle)\n' +
+          '- l,x1,y1,x2,y2,width,rrggbb[,opa] (thick line)\n' +
+          'Paint back-to-front using 18 to 45 clean, bold, recognizable, high-contrast shapes with a rich background, centered main subject, highlights, and cute details so it looks great on a small LCD.',
+      }),
+      options.timeoutMs || DRAW_TIMEOUT_MS
+    );
+    const parsed = sanitizeDrawingSpec(interaction?.output_text);
+    if (!parsed) {
+      return { error: 'Could not generate a valid drawing for that request.' };
+    }
+    return {
+      source: 'Gemini Vector Art',
+      model,
+      prompt: prompt.trim(),
+      shapes: parsed.count,
+      spec: parsed.spec,
+    };
+  } catch (error) {
+    const status = Number(error?.status || error?.code);
+    if (status === 429) return { error: 'Drawing quota is temporarily rate limited.' };
+    return { error: 'Could not generate the drawing right now.' };
+  }
+}

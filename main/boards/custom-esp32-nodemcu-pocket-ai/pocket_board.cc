@@ -290,6 +290,9 @@ private:
                 ESP_LOGW(TAG,
                          "Scenes: snow fire rain storm stars moon sun hearts matrix confetti ocean "
                          "rainbow off");
+        } else if (strncmp(command, "draw ", 5) == 0 && display_) {
+            if (!display_->ShowDrawing(command + 5))
+                ESP_LOGW(TAG, "Use draw <rrggbb>|<c/r/e/t/l ops>");
         } else if (strcmp(command, "setup") == 0)
 #if CONFIG_POCKET_HARDWARE_DIAGNOSTICS
             ESP_LOGI(TAG, "Offline diagnostics selected; use conversation firmware for Wi-Fi");

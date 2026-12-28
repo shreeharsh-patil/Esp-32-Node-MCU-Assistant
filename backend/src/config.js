@@ -53,6 +53,7 @@ export function readConfig(env = process.env) {
     adminToken, encryptionKey, databaseUrl: env.DATABASE_URL || '',
     model: env.GEMINI_LIVE_MODEL || 'gemini-3.8-live',
     toolModel: String(env.GEMINI_TOOL_MODEL || 'gemini-4-neon').trim(),
+    drawModel: String(env.GEMINI_DRAW_MODEL || 'gemini-helium').trim(),
     googleSearch: ['true', '1', 'on', 'yes'].includes(String(env.GEMINI_GOOGLE_SEARCH || '').trim().toLowerCase()),
     agent,
     voice: env.GEMINI_VOICE || 'Kore',

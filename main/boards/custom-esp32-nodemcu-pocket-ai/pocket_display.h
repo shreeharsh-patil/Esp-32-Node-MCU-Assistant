@@ -34,6 +34,7 @@ public:
     void PrintUiDiagnostics() const;
     bool PreviewExpression(const char* expression);
     bool ShowScene(const char* name, uint32_t duration_ms = 20000);
+    bool ShowDrawing(const char* spec, uint32_t duration_ms = 25000);
     void ShowClock(bool show);
     void StartDisplayTest();
     void HoldDisplayTest(pocket::PanelPattern pattern);
@@ -76,6 +77,7 @@ private:
     void BeginPanelTest(pocket::PanelPattern pattern, bool sequence);
     void EndPanelTest();
     bool ApplyScene(const char* name, uint32_t duration_ms);
+    bool ApplyDrawing(const char* spec, uint32_t duration_ms);
     void Caption(const char* text, uint32_t duration_ms = 8000, bool dialogue = false);
     static void RefreshEvent(lv_event_t* event);
 };
