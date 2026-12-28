@@ -463,6 +463,7 @@ async function connectKey(config, key, onMessage, onFailure, createClient, optio
         ...(typeof response?.displayed === 'boolean' ? { displayed: response.displayed } : {}),
         ...(typeof response?.played === 'boolean' ? { played: response.played } : {}),
         ...(typeof response?.shapes === 'number' ? { shapes: response.shapes } : {}),
+        ...(response?.error ? { error: String(response.error).slice(0, 140) } : {}),
         ms: Date.now() - startedAt,
       });
       return { id: call.id, name: call.name, response };

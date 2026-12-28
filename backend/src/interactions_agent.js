@@ -3,11 +3,14 @@ import { randomUUID } from 'node:crypto';
 const DEFAULT_TOOL_MODEL = 'gemini-4-neon';
 const DEFAULT_DRAW_MODEL = 'gemini-helium';
 const SEARCH_FALLBACK_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite'];
-const DRAW_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+const DRAW_FALLBACK_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 const SEARCH_PRIMARY_TIMEOUT_MS = 10000;
-const SEARCH_FALLBACK_TIMEOUT_MS = 7000;
-const DRAW_PRIMARY_TIMEOUT_MS = 9000;
-const DRAW_FALLBACK_TIMEOUT_MS = 7000;
+const SEARCH_FALLBACK_TIMEOUT_MS = 8000;
+const DRAW_PRIMARY_TIMEOUT_MS = 10000;
+const DRAW_FALLBACK_TIMEOUT_MS = 8000;
+const SEARCH_MAX_OUTPUT_TOKENS = 2048;
+const DRAW_MAX_OUTPUT_TOKENS = 2048;
+const TOTAL_FALLBACK_BUDGET_MS = 24000;
 const AGENT_TIMEOUT_MS = 10000;
 const MAX_AGENT_BODY_BYTES = 65536;
 const MAX_OUTPUT_CHARS = 1500;
@@ -201,6 +204,21 @@ function uniqueModels(primary, fallbacks) {
   return out;
 }
 
+function shortModelTag(model) {
+  return String(model || 'unknown').replace(/^gemini-/, '').slice(0, 16);
+}
+
+function attemptTag(api, model, meta) {
+  const apiShort = api === 'interactions' ? 'ix' : 'gc';
+  const reason = meta.status ? String(meta.status)
+    : (meta.code ? String(meta.code) : (/timed? ?out|abort/i.test(meta.message) ? 'TIMEOUT' : 'ERR'));
+  return `${shortModelTag(model)}/${apiShort}:${reason}`;
+}
+
+function supportsMinimalThinkingConfig(model) {
+  return /^gemini-(?:helium|3\.5-flash-lite)/.test(String(model || ''));
+}
+
 function supportsLowThinkingConfig(model) {
   return /^gemini-(?:4-|helium)/.test(String(model || ''));
 }
@@ -229,7 +247,7 @@ export async function searchWithGemini(ai, query, options = {}) {
             input: clean,
             tools: [{ type: 'google_search' }],
             store: false,
-            generation_config: { thinking_level: 'low', max_output_tokens: 512 },
+            generation_config: { thinking_level: 'low', max_output_tokens: SEARCH_MAX_OUTPUT_TOKENS },
             system_instruction: SEARCH_SYSTEM_INSTRUCTION,
           },
           { timeout_ms: timeoutMs, retries: NO_RETRY_OPTIONS },
@@ -259,14 +277,14 @@ export async function searchWithGemini(ai, query, options = {}) {
     const candidates = uniqueModels(primaryModel, SEARCH_FALLBACK_MODELS);
     const timeoutMs = options.fallbackTimeoutMs || options.timeoutMs || SEARCH_FALLBACK_TIMEOUT_MS;
     for (const candidate of candidates) {
-      const remaining = options.timeoutMs ? timeoutMs : 18000 - (Date.now() - startedAt);
+      const remaining = options.timeoutMs ? timeoutMs : TOTAL_FALLBACK_BUDGET_MS - (Date.now() - startedAt);
       if (remaining < 1500 && !options.timeoutMs) break;
       const callTimeout = Math.min(timeoutMs, remaining);
       try {
         const config = {
           tools: [{ googleSearch: {} }],
           systemInstruction: SEARCH_SYSTEM_INSTRUCTION,
-          maxOutputTokens: 512,
+          maxOutputTokens: SEARCH_MAX_OUTPUT_TOKENS,
           ...(supportsLowThinkingConfig(candidate) ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
         };
         const response = await withTimeout(
@@ -455,6 +473,8 @@ export async function checkTask(taskId, options = {}) {
 const HEX6 = /^#?([0-9a-fA-F]{6})$/;
 const HEX3 = /^#?([0-9a-fA-F]{3})$/;
 const SPEC_START_PATTERN = /#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\s*\|/;
+const SPEC_BG_NEWLINE_PATTERN = /^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})[ \t]*[\r\n]+/;
+const DEFAULT_DRAW_BG = '0b1224';
 
 const clampInt = (raw, lo, hi) => {
   if (typeof raw !== 'string' || !raw.trim()) return null;
@@ -558,12 +578,13 @@ export function sanitizeDrawingSpec(rawText) {
   const cleaned = rawText
     .replace(/```[a-z]*\s*/gi, '')
     .replace(/```/g, '')
+    .replace(/\*\*/g, '')
     .replace(/\bdraw:\s*/gi, '')
     .trim();
   let offset = 0;
   while (offset < cleaned.length) {
     const match = SPEC_START_PATTERN.exec(cleaned.slice(offset));
-    if (!match) return null;
+    if (!match) break;
     const bg = normHex(match[1]);
     const bodyStart = offset + match.index + match[0].length;
     if (bg) {
@@ -572,21 +593,36 @@ export function sanitizeDrawingSpec(rawText) {
     }
     offset += match.index + match[0].length;
   }
+  const nlMatch = SPEC_BG_NEWLINE_PATTERN.exec(cleaned);
+  if (nlMatch) {
+    const bg = normHex(nlMatch[1]);
+    if (bg) {
+      const parsed = parseDrawOps(bg, cleaned.slice(nlMatch[0].length));
+      if (parsed) return parsed;
+    }
+  }
+  const firstOpMatch = /(?:^|[\r\n])[ \t]*[-*]?[ \t]*([creltCRLET]\s*,\s*-?\d+)/.exec(cleaned);
+  if (firstOpMatch) {
+    const opStart = firstOpMatch.index + firstOpMatch[0].indexOf(firstOpMatch[1]);
+    const parsed = parseDrawOps(DEFAULT_DRAW_BG, cleaned.slice(opStart));
+    if (parsed && parsed.count >= 2) return parsed;
+  }
   return null;
 }
 
 export async function generateDrawing(ai, prompt, options = {}) {
-  if (typeof prompt !== 'string' || !prompt.trim() || prompt.trim().length > 200) {
-    return { displayed: false, error: 'Drawing prompt must be 1–200 characters.' };
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    return { displayed: false, error: 'Drawing prompt must not be empty.' };
   }
   const hasInteractions = typeof ai?.interactions?.create === 'function';
   const hasGenerateContent = typeof ai?.models?.generateContent === 'function';
   if (!hasInteractions && !hasGenerateContent) {
     return { displayed: false, error: 'AI drawing is unavailable in this environment.' };
   }
-  const cleanPrompt = prompt.trim();
+  const cleanPrompt = prompt.trim().slice(0, 200);
   const primaryModel = String(options.model || DEFAULT_DRAW_MODEL).trim() || DEFAULT_DRAW_MODEL;
   const startedAt = Date.now();
+  const attempts = [];
   let lastMeta = { status: null, code: null, message: 'No response' };
 
   if (hasInteractions) {
@@ -598,7 +634,10 @@ export async function generateDrawing(ai, prompt, options = {}) {
             model: primaryModel,
             input: `Draw on a 280x240 screen: ${cleanPrompt}`,
             store: false,
-            generation_config: { thinking_level: 'low', max_output_tokens: 900 },
+            generation_config: {
+              thinking_level: supportsMinimalThinkingConfig(primaryModel) ? 'minimal' : 'low',
+              max_output_tokens: DRAW_MAX_OUTPUT_TOKENS,
+            },
             system_instruction: DRAW_SYSTEM_INSTRUCTION,
           },
           { timeout_ms: timeoutMs, retries: NO_RETRY_OPTIONS },
@@ -618,9 +657,11 @@ export async function generateDrawing(ai, prompt, options = {}) {
         };
       }
       lastMeta = { status: null, code: 'INVALID_SPEC', message: sanitizeErrorText(rawText || 'empty output') };
-      logToolEvent('warn', 'draw_image', { api: 'interactions', model: primaryModel, ok: false, ...lastMeta, ms: Date.now() - startedAt });
+      attempts.push(attemptTag('interactions', primaryModel, lastMeta));
+      logToolEvent('warn', 'draw_image', { api: 'interactions', model: primaryModel, ok: false, rawLen: rawText.length, ...lastMeta, ms: Date.now() - startedAt });
     } catch (error) {
       lastMeta = errorMeta(error);
+      attempts.push(attemptTag('interactions', primaryModel, lastMeta));
       logToolEvent('warn', 'draw_image', { api: 'interactions', model: primaryModel, ok: false, ...lastMeta, ms: Date.now() - startedAt });
     }
   }
@@ -629,14 +670,16 @@ export async function generateDrawing(ai, prompt, options = {}) {
     const candidates = uniqueModels(primaryModel, DRAW_FALLBACK_MODELS);
     const timeoutMs = options.fallbackTimeoutMs || options.timeoutMs || DRAW_FALLBACK_TIMEOUT_MS;
     for (const candidate of candidates) {
-      const remaining = options.timeoutMs ? timeoutMs : 18000 - (Date.now() - startedAt);
+      const remaining = options.timeoutMs ? timeoutMs : TOTAL_FALLBACK_BUDGET_MS - (Date.now() - startedAt);
       if (remaining < 1500 && !options.timeoutMs) break;
       const callTimeout = Math.min(timeoutMs, remaining);
       try {
         const config = {
           systemInstruction: DRAW_SYSTEM_INSTRUCTION,
-          maxOutputTokens: 900,
-          ...(supportsLowThinkingConfig(candidate) ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
+          maxOutputTokens: DRAW_MAX_OUTPUT_TOKENS,
+          ...(supportsMinimalThinkingConfig(candidate)
+            ? { thinkingConfig: { thinkingLevel: 'MINIMAL' } }
+            : (supportsLowThinkingConfig(candidate) ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {})),
         };
         const response = await withTimeout(
           ai.models.generateContent({
@@ -646,6 +689,7 @@ export async function generateDrawing(ai, prompt, options = {}) {
           }),
           callTimeout
         );
+        const finishReason = response?.candidates?.[0]?.finishReason || null;
         const rawText = extractGenerateContentText(response);
         const parsed = sanitizeDrawingSpec(rawText);
         if (parsed) {
@@ -658,18 +702,21 @@ export async function generateDrawing(ai, prompt, options = {}) {
             spec: parsed.spec,
           };
         }
-        lastMeta = { status: null, code: 'INVALID_SPEC', message: sanitizeErrorText(rawText || 'empty output') };
-        logToolEvent('warn', 'draw_image', { api: 'generateContent', model: candidate, ok: false, ...lastMeta, ms: Date.now() - startedAt });
+        lastMeta = { status: null, code: finishReason === 'MAX_TOKENS' ? 'MAX_TOKENS' : 'INVALID_SPEC', message: sanitizeErrorText(rawText || 'empty output') };
+        attempts.push(attemptTag('generateContent', candidate, lastMeta));
+        logToolEvent('warn', 'draw_image', { api: 'generateContent', model: candidate, ok: false, finishReason, rawLen: rawText.length, ...lastMeta, ms: Date.now() - startedAt });
       } catch (error) {
         lastMeta = errorMeta(error);
+        attempts.push(attemptTag('generateContent', candidate, lastMeta));
         logToolEvent('warn', 'draw_image', { api: 'generateContent', model: candidate, ok: false, ...lastMeta, ms: Date.now() - startedAt });
         if (lastMeta.status === 401 || lastMeta.status === 403) break;
       }
     }
   }
 
-  if (lastMeta.code === 'INVALID_SPEC') {
-    return { displayed: false, error: 'Could not generate a valid drawing for that request.' };
+  const detail = attempts.length ? ` [${attempts.join(', ')}]` : '';
+  if (lastMeta.code === 'INVALID_SPEC' || lastMeta.code === 'MAX_TOKENS') {
+    return { displayed: false, error: `Could not generate a valid drawing for that request.${detail}` };
   }
-  return { displayed: false, error: friendlyApiError('Drawing', lastMeta) };
+  return { displayed: false, error: `${friendlyApiError('Drawing', lastMeta)}${detail}` };
 }

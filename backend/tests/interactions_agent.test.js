@@ -184,13 +184,19 @@ test('sanitizeDrawingSpec validates, clamps, strips markdown, and bounds ops', (
   const prose = sanitizeDrawingSpec('A bad | example:\n#123|\n- c,140,120,40,#fff.\ne,140,140,30,20,0f8');
   assert.ok(prose);
   assert.equal(prose.spec, 'draw:112233|c,140,120,40,ffffff;e,140,140,30,20,00ff88');
+  const newlineBg = sanitizeDrawingSpec('**#0a1b2c**\nc,140,120,30,ffd147\nr,10,20,30,40,112233');
+  assert.ok(newlineBg);
+  assert.equal(newlineBg.spec, 'draw:0a1b2c|c,140,120,30,ffd147;r,10,20,30,40,112233');
+  const opOnly = sanitizeDrawingSpec('c,140,120,30,ffd147;e,140,170,40,12,00d4aa');
+  assert.ok(opOnly);
+  assert.equal(opOnly.spec, 'draw:0b1224|c,140,120,30,ffd147;e,140,170,40,12,00d4aa');
   assert.equal(sanitizeDrawingSpec('not a drawing'), null);
   assert.equal(sanitizeDrawingSpec('000000|bad,1,2'), null);
   assert.equal(sanitizeDrawingSpec('000000|c,,,50,ff0000'), null);
   assert.equal(sanitizeDrawingSpec('000000|c,140,120,,ff0000'), null);
 });
 
-test('generateDrawing uses low thinking and falls back to generateContent when Interactions fails', async () => {
+test('generateDrawing uses minimal thinking, generous token budget, and falls back to generateContent with attempt diagnostics', async () => {
   let interactionParams = null;
   const fallbackModels = [];
   const mockAi = {
@@ -202,16 +208,20 @@ test('generateDrawing uses low thinking and falls back to generateContent when I
     },
     models: {
       generateContent: async params => {
-        fallbackModels.push(params.model);
+        fallbackModels.push({ model: params.model, config: params.config });
         return { text: 'Sure!\n0b1224|c,140,120,45,ffaa00\nt,140,30,110,90,170,90,ff3333' };
       },
     },
   };
-  const drawing = await generateDrawing(mockAi, 'a rocket');
-  assert.equal(interactionParams.generation_config.thinking_level, 'low');
+  const drawing = await generateDrawing(mockAi, 'a rocket '.repeat(40));
+  assert.equal(interactionParams.generation_config.thinking_level, 'minimal');
+  assert.equal(interactionParams.generation_config.max_output_tokens, 2048);
   assert.match(interactionParams.system_instruction, /10 to 24 intentional geometric shapes/);
   assert.match(interactionParams.system_instruction, /NO random scattered circles/);
-  assert.deepEqual(fallbackModels, ['gemini-helium']);
+  assert.equal(fallbackModels.length, 1);
+  assert.equal(fallbackModels[0].model, 'gemini-helium');
+  assert.equal(fallbackModels[0].config.maxOutputTokens, 2048);
+  assert.equal(fallbackModels[0].config.thinkingConfig.thinkingLevel, 'MINIMAL');
   assert.equal(drawing.shapes, 2);
   assert.match(drawing.spec, /^draw:0b1224\|c,140,120,45,ffaa00;t,140,30,110,90,170,90,ff3333$/);
 
@@ -222,6 +232,8 @@ test('generateDrawing uses low thinking and falls back to generateContent when I
   const failed = await generateDrawing(failingAi, 'a rocket', { timeoutMs: 2000 });
   assert.equal(failed.displayed, false);
   assert.match(failed.error, /HTTP 500/);
+  assert.match(failed.error, /helium\/ix:500/);
+  assert.match(failed.error, /3\.5-flash-lite\/gc:500/);
 });
 
 test('searchWithGemini falls back to generateContent with googleSearch grounding', async () => {
