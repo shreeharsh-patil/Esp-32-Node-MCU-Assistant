@@ -38,6 +38,7 @@ export function readConfig(env = process.env) {
     keyCooldownMs: cooldown * 1000,
     adminToken, encryptionKey, databaseUrl: env.DATABASE_URL || '',
     model: env.GEMINI_LIVE_MODEL || 'gemini-3.8-live',
+    googleSearch: !['false', '0', 'off', 'no'].includes(String(env.GEMINI_GOOGLE_SEARCH || '').trim().toLowerCase()),
     voice: env.GEMINI_VOICE || 'Kore',
     instructions: env.ASSISTANT_INSTRUCTIONS ||
       "You are Shreeharsh Assistant. Be friendly and concise. Answer in the user's language. Keep spoken replies short.",
