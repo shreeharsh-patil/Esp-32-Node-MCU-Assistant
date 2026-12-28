@@ -160,11 +160,79 @@ test('sanitizeDrawingSpec validates, clamps, strips markdown, and bounds ops', (
   assert.ok(parsed);
   assert.equal(parsed.count, 5);
   assert.match(parsed.spec, /^draw:0b1224\|c,140,120,50,ffd147;r,340,-60,80,40,112233,8,80;t,140,40,100,100,180,100,ff4422;l,10,200,270,200,5,ffffff;e,140,120,40,20,00ff88$/);
+  const prose = sanitizeDrawingSpec('A bad | example:\n#123|\n- c,140,120,40,#fff.\ne,140,140,30,20,0f8');
+  assert.ok(prose);
+  assert.equal(prose.spec, 'draw:112233|c,140,120,40,ffffff;e,140,140,30,20,00ff88');
   assert.equal(sanitizeDrawingSpec('not a drawing'), null);
   assert.equal(sanitizeDrawingSpec('000000|bad,1,2'), null);
 });
 
-test('generateDrawing and draw_image tool send compact draw spec without echoing spec to Live', async () => {
+test('generateDrawing uses low thinking and falls back to generateContent when Interactions fails', async () => {
+  let interactionParams = null;
+  const fallbackModels = [];
+  const mockAi = {
+    interactions: {
+      create: async params => {
+        interactionParams = params;
+        throw Object.assign(new Error('not found'), { status: 404 });
+      },
+    },
+    models: {
+      generateContent: async params => {
+        fallbackModels.push(params.model);
+        return { text: 'Sure!\n0b1224|c,140,120,45,ffaa00\nt,140,30,110,90,170,90,ff3333' };
+      },
+    },
+  };
+  const drawing = await generateDrawing(mockAi, 'a rocket');
+  assert.equal(interactionParams.generation_config.thinking_level, 'low');
+  assert.deepEqual(fallbackModels, ['gemini-helium']);
+  assert.equal(drawing.shapes, 2);
+  assert.match(drawing.spec, /^draw:0b1224\|c,140,120,45,ffaa00;t,140,30,110,90,170,90,ff3333$/);
+
+  const failingAi = {
+    interactions: { create: async () => { throw Object.assign(new Error('boom'), { status: 500 }); } },
+    models: { generateContent: async () => { throw Object.assign(new Error('boom'), { status: 500 }); } },
+  };
+  const failed = await generateDrawing(failingAi, 'a rocket', { timeoutMs: 2000 });
+  assert.equal(failed.displayed, false);
+  assert.match(failed.error, /HTTP 500/);
+});
+
+test('searchWithGemini falls back to generateContent with googleSearch grounding', async () => {
+  let received = null;
+  const mockAi = {
+    interactions: {
+      create: async params => {
+        received = params;
+        throw Object.assign(new Error('timeout'), { status: 504 });
+      },
+    },
+    models: {
+      generateContent: async params => {
+        assert.deepEqual(params.config.tools, [{ googleSearch: {} }]);
+        assert.equal(params.config.thinkingConfig.thinkingLevel, 'LOW');
+        return {
+          text: 'Gold is around 8,000 INR per gram today.',
+          candidates: [{
+            groundingMetadata: {
+              groundingChunks: [
+                { web: { title: 'Market Watch', uri: 'https://market.example/gold' } },
+              ],
+            },
+          }],
+        };
+      },
+    },
+  };
+  const res = await searchWithGemini(mockAi, 'gold price today');
+  assert.equal(received.generation_config.thinking_level, 'low');
+  assert.equal(res.source, 'Gemini Google Search');
+  assert.match(res.answer, /Gold is around/);
+  assert.deepEqual(res.sources, [{ title: 'Market Watch', url: 'https://market.example/gold' }]);
+});
+
+test('generateDrawing and draw_image tool send compact draw spec and report displayed false on failure', async () => {
   const mockAi = {
     interactions: {
       create: async params => {
@@ -181,18 +249,31 @@ test('generateDrawing and draw_image tool send compact draw spec without echoing
   const toolResponses = [];
   let callbacks;
   const provider = await openGemini(readConfig({ GEMINI_API_KEYS: 'k1' }), () => {}, () => {}, {
-    onEmotion: payload => sent.push(payload),
-    drawImage: async (_ai, prompt) => ({ source: 'Gemini Vector Art', prompt, shapes: 2, spec: 'draw:0b1224|c,140,120,45,ffaa00' }),
+    onEmotion: payload => {
+      if (payload.includes('closed')) return false;
+      sent.push(payload);
+      return true;
+    },
+    drawImage: async (_ai, prompt) => prompt === 'fail'
+      ? { displayed: false, error: 'Drawing quota is temporarily rate limited.' }
+      : ({ source: 'Gemini Vector Art', prompt, shapes: 2, spec: prompt === 'closed' ? 'draw:000000|closed' : 'draw:0b1224|c,140,120,45,ffaa00' }),
     createClient: () => ({ live: { connect: async options => {
       callbacks = options.callbacks;
       assert.ok(options.config.tools[0].functionDeclarations.some(d => d.name === 'draw_image'));
       return { sendToolResponse: value => toolResponses.push(value), sendRealtimeInput() {}, close() {} };
     } } }),
   });
-  callbacks.onmessage({ toolCall: { functionCalls: [{ id: 'd1', name: 'draw_image', args: { prompt: 'cute cat' } }] } });
+  callbacks.onmessage({ toolCall: { functionCalls: [
+    { id: 'd1', name: 'draw_image', args: { prompt: 'cute cat' } },
+    { id: 'd2', name: 'draw_image', args: { prompt: 'fail' } },
+    { id: 'd3', name: 'draw_image', args: { prompt: 'closed' } },
+  ] } });
   for (let i = 0; i < 40 && !toolResponses.length; i++) await new Promise(done => setTimeout(done, 10));
   assert.deepEqual(sent, ['draw:0b1224|c,140,120,45,ffaa00']);
   assert.equal(toolResponses[0].functionResponses[0].response.displayed, true);
   assert.equal(toolResponses[0].functionResponses[0].response.spec, undefined);
+  assert.equal(toolResponses[0].functionResponses[1].response.displayed, false);
+  assert.match(toolResponses[0].functionResponses[1].response.error, /rate limited/i);
+  assert.equal(toolResponses[0].functionResponses[2].response.displayed, false);
   provider.close();
 });

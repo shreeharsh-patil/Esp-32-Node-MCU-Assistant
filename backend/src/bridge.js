@@ -53,7 +53,11 @@ export class VoiceBridge {
   }
 
   sendJson(value) {
-    if (!this.closed && this.ws.readyState === 1) this.ws.send(JSON.stringify(value));
+    if (!this.closed && this.ws.readyState === 1) {
+      this.ws.send(JSON.stringify(value));
+      return true;
+    }
+    return false;
   }
 
   handlePacket(packet) {
