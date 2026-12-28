@@ -39,6 +39,15 @@ const schema = [
   `CREATE INDEX IF NOT EXISTS assistant_reminders_device ON assistant_reminders (device_id, completed, due_at)`,
 ];
 
+const LEGACY_LIVE_MODELS = new Set([
+  'gemini-3.8-live',
+  'gemini-3.8-live-extended-thinking',
+  'gemini-3.1-flash-live-preview',
+  'gemini-2.5-flash-native-audio-preview-12-2025',
+  'gemini-live-2.5-flash-preview',
+  'gemini-2.0-flash-live-001',
+]);
+
 export class DatabaseStore {
   constructor(config, query) {
     this.config = config;
@@ -74,12 +83,21 @@ export class DatabaseStore {
         results = await this.sql.transaction(statements.map(([statement, params]) => this.sql.query(statement, params)),
           { fetchOptions: { signal: AbortSignal.timeout(8000) } });
       }
-      // Migrate older dashboard profiles: provider credentials now belong only
-      // to the private server environment. Preserve all other saved settings.
+      // Migrate older dashboard profiles: provider credentials belong only to
+      // the private server environment, and deprecated Live models upgrade to
+      // the configured current Live model (default: gemini-live-1).
       const [row] = results.at(-1);
       const stored = decrypt(row.encrypted, this.config.encryptionKey);
+      let migrated = false;
       if (Object.hasOwn(stored, 'apiKeys')) {
         delete stored.apiKeys;
+        migrated = true;
+      }
+      if (LEGACY_LIVE_MODELS.has(stored.model)) {
+        stored.model = this.config.model || 'gemini-live-1';
+        migrated = true;
+      }
+      if (migrated) {
         await this.query('UPDATE assistant_config SET revision = $1, encrypted = $2 WHERE id = 1 AND revision = $3',
           [randomUUID(), encrypt(stored, this.config.encryptionKey), row.revision]);
       }

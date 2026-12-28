@@ -106,12 +106,15 @@ test('legacy stored keys are removed and cannot override changed or empty enviro
   const { store, query, config } = databaseFixture();
   const profile = await store.profile();
   await query('UPDATE assistant_config SET encrypted = $1 WHERE id = 1',
-    [encrypt({ ...profile, apiKeys: ['legacy-provider-key'], voice: 'Puck' }, config.encryptionKey)]);
-  const redeployed = new DatabaseStore({ ...config, apiKeys: ['environment-key'] }, query);
+    [encrypt({ ...profile, apiKeys: ['legacy-provider-key'], model: 'gemini-3.8-live', voice: 'Puck' }, config.encryptionKey)]);
+  const redeployed = new DatabaseStore({ ...config, apiKeys: ['environment-key'], model: 'gemini-live-1' }, query);
   assert.deepEqual((await redeployed.runtime()).apiKeys, ['environment-key']);
+  assert.equal((await redeployed.runtime()).model, 'gemini-live-1');
   assert.equal((await redeployed.profile()).voice, 'Puck');
   const [row] = await query('SELECT encrypted FROM assistant_config WHERE id = 1');
-  assert.equal(Object.hasOwn(decrypt(row.encrypted, config.encryptionKey), 'apiKeys'), false);
+  const decrypted = decrypt(row.encrypted, config.encryptionKey);
+  assert.equal(Object.hasOwn(decrypted, 'apiKeys'), false);
+  assert.equal(decrypted.model, 'gemini-live-1');
   assert.deepEqual((await new DatabaseStore({ ...config, apiKeys: [] }, query).runtime()).apiKeys, []);
 });
 
