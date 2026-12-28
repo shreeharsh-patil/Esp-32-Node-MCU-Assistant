@@ -31,6 +31,12 @@ const schema = [
     device_id TEXT NOT NULL, role TEXT NOT NULL, encrypted TEXT NOT NULL, created_at TEXT NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS assistant_messages_device ON assistant_messages (device_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS assistant_sessions_started ON assistant_sessions (started_at)`,
+  `CREATE TABLE IF NOT EXISTS assistant_notes (id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+    encrypted TEXT NOT NULL, created_at TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS assistant_notes_device ON assistant_notes (device_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS assistant_reminders (id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+    encrypted TEXT NOT NULL, due_at TEXT, completed BOOLEAN NOT NULL DEFAULT false, created_at TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS assistant_reminders_device ON assistant_reminders (device_id, completed, due_at)`,
 ];
 
 export class DatabaseStore {
@@ -199,5 +205,126 @@ export class DatabaseStore {
     const sessions = await this.query('SELECT * FROM assistant_sessions ORDER BY started_at DESC LIMIT 8');
     return { devices: devices.length, connected: devices.filter(device => device.state !== 'offline' && device.last_seen &&
       Date.now() - Date.parse(device.last_seen) < 60000).length, sessions: Number(count.total), recentSessions: sessions };
+  }
+  async saveNote(deviceId, text) {
+    if (!validDeviceId(deviceId)) return { error: 'Invalid device ID.' };
+    if (typeof text !== 'string' || !text.trim() || text.trim().length > 500) {
+      return { error: 'Note text must be 1–500 characters.' };
+    }
+    await this.init();
+    const [count] = await this.query('SELECT COUNT(*) AS total FROM assistant_notes WHERE device_id = $1', [deviceId]);
+    if (Number(count?.total || 0) >= 100) return { error: 'Note limit reached (100). Delete an old note first.' };
+    const id = randomUUID().slice(0, 8);
+    const createdAt = now();
+    const clean = text.trim();
+    await this.query('INSERT INTO assistant_notes (id, device_id, encrypted, created_at) VALUES ($1, $2, $3, $4)',
+      [id, deviceId, encrypt(clean, this.config.encryptionKey), createdAt]);
+    return { saved: true, id, text: clean, createdAt };
+  }
+  async listNotes(deviceId, limit = 20) {
+    if (!validDeviceId(deviceId)) return { error: 'Invalid device ID.' };
+    await this.init();
+    const safeLimit = Math.min(50, Math.max(1, Number.isInteger(limit) ? limit : 20));
+    const rows = await this.query(
+      'SELECT id, encrypted, created_at FROM assistant_notes WHERE device_id = $1 ORDER BY created_at DESC LIMIT $2',
+      [deviceId, safeLimit]
+    );
+    return {
+      notes: rows.map(row => ({
+        id: row.id,
+        text: String(decrypt(row.encrypted, this.config.encryptionKey)),
+        createdAt: row.created_at,
+      })),
+    };
+  }
+  async deleteNote(deviceId, target) {
+    if (!validDeviceId(deviceId)) return { error: 'Invalid device ID.' };
+    if (typeof target !== 'string' || !target.trim() || target.trim().length > 200) {
+      return { error: 'Provide the note ID or a short phrase from the note to delete.' };
+    }
+    await this.init();
+    const needle = target.trim().toLowerCase();
+    const rows = await this.query(
+      'SELECT id, encrypted, created_at FROM assistant_notes WHERE device_id = $1 ORDER BY created_at DESC LIMIT 100',
+      [deviceId]
+    );
+    const notes = rows.map(row => ({ id: row.id, text: String(decrypt(row.encrypted, this.config.encryptionKey)) }));
+    const exact = notes.find(note => note.id.toLowerCase() === needle);
+    const matches = exact ? [exact] : notes.filter(note => note.text.toLowerCase().includes(needle));
+    if (!matches.length) return { error: `No saved note matched "${target.trim()}".` };
+    if (matches.length > 1) {
+      return { error: 'Multiple notes matched; ask the user to be more specific.', matches: matches.slice(0, 5) };
+    }
+    await this.query('DELETE FROM assistant_notes WHERE id = $1 AND device_id = $2', [matches[0].id, deviceId]);
+    return { deleted: true, id: matches[0].id, text: matches[0].text };
+  }
+  async addReminder(deviceId, text, dueAt = null) {
+    if (!validDeviceId(deviceId)) return { error: 'Invalid device ID.' };
+    if (typeof text !== 'string' || !text.trim() || text.trim().length > 300) {
+      return { error: 'Reminder text must be 1–300 characters.' };
+    }
+    let cleanDue = null;
+    if (dueAt !== null && dueAt !== undefined && String(dueAt).trim()) {
+      const candidate = String(dueAt).trim().slice(0, 64);
+      cleanDue = candidate;
+    }
+    await this.init();
+    const [count] = await this.query(
+      'SELECT COUNT(*) AS total FROM assistant_reminders WHERE device_id = $1 AND completed = false',
+      [deviceId]
+    );
+    if (Number(count?.total || 0) >= 100) return { error: 'Active reminder limit reached (100). Complete one first.' };
+    const id = randomUUID().slice(0, 8);
+    const createdAt = now();
+    const clean = text.trim();
+    await this.query(
+      'INSERT INTO assistant_reminders (id, device_id, encrypted, due_at, completed, created_at) VALUES ($1, $2, $3, $4, false, $5)',
+      [id, deviceId, encrypt(clean, this.config.encryptionKey), cleanDue, createdAt]
+    );
+    return { saved: true, id, text: clean, dueAt: cleanDue, createdAt, offlineAlarm: false };
+  }
+  async listReminders(deviceId, includeCompleted = false) {
+    if (!validDeviceId(deviceId)) return { error: 'Invalid device ID.' };
+    await this.init();
+    const rows = includeCompleted
+      ? await this.query(
+        'SELECT id, encrypted, due_at, completed, created_at FROM assistant_reminders WHERE device_id = $1 ORDER BY completed ASC, created_at DESC LIMIT 50',
+        [deviceId]
+      )
+      : await this.query(
+        'SELECT id, encrypted, due_at, completed, created_at FROM assistant_reminders WHERE device_id = $1 AND completed = false ORDER BY created_at DESC LIMIT 50',
+        [deviceId]
+      );
+    return {
+      reminders: rows.map(row => ({
+        id: row.id,
+        text: String(decrypt(row.encrypted, this.config.encryptionKey)),
+        dueAt: row.due_at,
+        completed: Boolean(row.completed),
+        createdAt: row.created_at,
+      })),
+    };
+  }
+  async completeReminder(deviceId, target) {
+    if (!validDeviceId(deviceId)) return { error: 'Invalid device ID.' };
+    if (typeof target !== 'string' || !target.trim() || target.trim().length > 200) {
+      return { error: 'Provide the reminder ID or a short phrase from the reminder.' };
+    }
+    await this.init();
+    const needle = target.trim().toLowerCase();
+    const rows = await this.query(
+      'SELECT id, encrypted, due_at FROM assistant_reminders WHERE device_id = $1 AND completed = false ORDER BY created_at DESC LIMIT 100',
+      [deviceId]
+    );
+    const items = rows.map(row => ({ id: row.id, text: String(decrypt(row.encrypted, this.config.encryptionKey)), dueAt: row.due_at }));
+    const exact = items.find(item => item.id.toLowerCase() === needle);
+    const matches = exact ? [exact] : items.filter(item => item.text.toLowerCase().includes(needle));
+    if (!matches.length) return { error: `No active reminder matched "${target.trim()}".` };
+    if (matches.length > 1) {
+      return { error: 'Multiple reminders matched; ask the user to be more specific.', matches: matches.slice(0, 5) };
+    }
+    await this.query('UPDATE assistant_reminders SET completed = true WHERE id = $1 AND device_id = $2',
+      [matches[0].id, deviceId]);
+    return { completed: true, id: matches[0].id, text: matches[0].text };
   }
 }
