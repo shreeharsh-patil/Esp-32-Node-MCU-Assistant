@@ -1,0 +1,155 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readConfig } from '../src/config.js';
+import { openGemini } from '../src/gemini.js';
+import { searchWithGemini, submitTask, checkTask } from '../src/interactions_agent.js';
+
+test('config validates optional AGENT_BASE_URL and GEMINI_TOOL_MODEL', () => {
+  const cfg = readConfig({
+    GEMINI_API_KEYS: 'k1',
+    GEMINI_TOOL_MODEL: 'gemini-helium',
+    AGENT_BASE_URL: 'https://agent.example.com/',
+    AGENT_BEARER_TOKEN: 'tok',
+    CF_ACCESS_CLIENT_ID: 'cid',
+    CF_ACCESS_CLIENT_SECRET: 'csec',
+  });
+  assert.equal(cfg.toolModel, 'gemini-helium');
+  assert.equal(cfg.agent.baseUrl, 'https://agent.example.com');
+  assert.equal(cfg.agent.bearerToken, 'tok');
+  assert.equal(readConfig({ GEMINI_API_KEYS: 'k1' }).toolModel, 'gemini-4-neon');
+  assert.equal(readConfig({ GEMINI_API_KEYS: 'k1' }).agent, null);
+  assert.throws(() => readConfig({ AGENT_BASE_URL: 'http://insecure.example.com' }), /HTTPS origin/);
+  assert.throws(() => readConfig({ AGENT_BASE_URL: 'https://agent.example.com/v1' }), /HTTPS origin/);
+});
+
+test('searchWithGemini uses Interactions API with google_search and extracts HTTPS sources', async () => {
+  let received = null;
+  const mockAi = {
+    interactions: {
+      create: async params => {
+        received = params;
+        return {
+          output_text: 'India won the match on 28 December 2026.',
+          steps: [{
+            google_search_result: {
+              results: [
+                { title: 'Sports Daily', url: 'https://sports.example/match' },
+                { title: 'Insecure', url: 'http://bad.example/match' },
+              ],
+            },
+          }],
+        };
+      },
+    },
+  };
+  const res = await searchWithGemini(mockAi, 'India cricket score today', { model: 'gemini-4-neon' });
+  assert.equal(received.model, 'gemini-4-neon');
+  assert.equal(received.store, false);
+  assert.deepEqual(received.tools, [{ type: 'google_search' }]);
+  assert.equal(res.source, 'Gemini Google Search');
+  assert.match(res.answer, /India won/);
+  assert.deepEqual(res.sources, [{ title: 'Sports Daily', url: 'https://sports.example/match' }]);
+  assert.ok((await searchWithGemini(mockAi, '')).error);
+  const limited = await searchWithGemini({
+    interactions: { create: async () => { throw Object.assign(new Error('429'), { status: 429 }); } },
+  }, 'test');
+  assert.match(limited.error, /rate limited/i);
+});
+
+test('submitTask and checkTask use Gemini Interactions background mode by default', async () => {
+  let createParams = null;
+  const mockAi = {
+    interactions: {
+      create: async params => {
+        createParams = params;
+        return { id: 'int_abc123', status: 'in_progress' };
+      },
+      get: async id => ({
+        id,
+        status: 'completed',
+        output_text: 'Research complete: ESP32-WROOM-32 has 4 MB flash.',
+      }),
+    },
+  };
+  const submitted = await submitTask('Compare ESP32 variants', { ai: mockAi, model: 'gemini-4-neon' });
+  assert.equal(createParams.background, true);
+  assert.equal(createParams.store, true);
+  assert.equal(submitted.backend, 'gemini-interactions');
+  assert.equal(submitted.taskId, 'ix:int_abc123');
+
+  const checked = await checkTask(submitted.taskId, { ai: mockAi });
+  assert.equal(checked.status, 'completed');
+  assert.match(checked.output, /ESP32-WROOM-32/);
+  assert.ok((await checkTask('badprefix:123', { ai: mockAi })).error);
+  assert.ok((await checkTask('ix:../evil', { ai: mockAi })).error);
+});
+
+test('submitTask and checkTask support Hermes-compatible external agent API safely', async () => {
+  const seen = [];
+  const agent = {
+    baseUrl: 'https://agent.example.com',
+    bearerToken: 'secret-token',
+    cfClientId: 'cf-id',
+    cfClientSecret: 'cf-secret',
+  };
+  const mockFetch = async (url, init) => {
+    seen.push({ url, init });
+    if (init.method === 'POST') {
+      return {
+        status: 202,
+        ok: true,
+        headers: new Headers({ 'content-length': '40' }),
+        text: async () => JSON.stringify({ run_id: 'task_42', status: 'queued' }),
+      };
+    }
+    return {
+      status: 200,
+      ok: true,
+      headers: new Headers({ 'content-length': '68' }),
+      text: async () => JSON.stringify({ run_id: 'task_42', status: 'completed', output: 'All done.' }),
+    };
+  };
+  const submitted = await submitTask('Check inventory', { agent, fetch: mockFetch, idempotencyKey: 'idem-1' });
+  assert.equal(submitted.backend, 'external-agent');
+  assert.equal(submitted.taskId, 'agent:task_42');
+  assert.equal(seen[0].url, 'https://agent.example.com/v1/runs');
+  assert.equal(seen[0].init.headers.Authorization, 'Bearer secret-token');
+  assert.equal(seen[0].init.headers['CF-Access-Client-Id'], 'cf-id');
+  assert.equal(seen[0].init.headers['Idempotency-Key'], 'idem-1');
+
+  const checked = await checkTask('agent:task_42', { agent, fetch: mockFetch });
+  assert.equal(checked.status, 'completed');
+  assert.equal(checked.output, 'All done.');
+  assert.equal(seen[1].url, 'https://agent.example.com/v1/runs/task_42');
+  assert.ok((await checkTask('agent:../etc', { agent, fetch: mockFetch })).error);
+});
+
+test('Gemini Live wires search_with_gemini, submit_task, and check_task', async () => {
+  const cfg = readConfig({ GEMINI_API_KEYS: 'k1' });
+  let callbacks;
+  const responses = [];
+  const provider = await openGemini(cfg, () => {}, () => {}, {
+    geminiSearch: async (_ai, query) => ({ source: 'Gemini Google Search', answer: `Result for ${query}` }),
+    submitTask: async input => ({ backend: 'gemini-interactions', taskId: 'ix:t1', status: 'queued', input }),
+    checkTask: async taskId => ({ backend: 'gemini-interactions', taskId, status: 'completed', output: 'Done!' }),
+    createClient: () => ({ live: { connect: async options => {
+      callbacks = options.callbacks;
+      const names = options.config.tools[0].functionDeclarations.map(d => d.name);
+      assert.ok(names.includes('search_with_gemini'));
+      assert.ok(names.includes('submit_task'));
+      assert.ok(names.includes('check_task'));
+      assert.ok(!options.config.tools.some(t => Object.hasOwn(t, 'googleSearch')));
+      return { sendToolResponse: value => responses.push(value), sendRealtimeInput() {}, close() {} };
+    } } }),
+  });
+  callbacks.onmessage({ toolCall: { functionCalls: [
+    { id: 's1', name: 'search_with_gemini', args: { query: 'gold price Pune' } },
+    { id: 't1', name: 'submit_task', args: { input: 'research ESP32 audio' } },
+    { id: 'c1', name: 'check_task', args: { taskId: 'ix:t1' } },
+  ] } });
+  for (let i = 0; i < 40 && !responses.length; i++) await new Promise(done => setTimeout(done, 10));
+  assert.equal(responses[0].functionResponses[0].response.answer, 'Result for gold price Pune');
+  assert.equal(responses[0].functionResponses[1].response.taskId, 'ix:t1');
+  assert.equal(responses[0].functionResponses[2].response.output, 'Done!');
+  provider.close();
+});

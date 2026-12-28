@@ -31,6 +31,20 @@ export function readConfig(env = process.env) {
   if (adminToken && !/^[A-Za-z0-9_-]{32,128}$/.test(adminToken)) throw new Error('ADMIN_TOKEN must be 32-128 URL-safe characters');
   const encryptionKey = env.SETTINGS_ENCRYPTION_KEY || '';
   if (encryptionKey && !/^[a-fA-F0-9]{64}$/.test(encryptionKey)) throw new Error('SETTINGS_ENCRYPTION_KEY must be 64 hexadecimal characters');
+  const agentBase = (env.AGENT_BASE_URL || '').trim();
+  if (agentBase) {
+    const parsedAgent = new URL(agentBase);
+    if (parsedAgent.protocol !== 'https:' || parsedAgent.username || parsedAgent.password ||
+        parsedAgent.search || parsedAgent.hash || !['', '/'].includes(parsedAgent.pathname)) {
+      throw new Error('AGENT_BASE_URL must be an HTTPS origin');
+    }
+  }
+  const agent = agentBase ? {
+    baseUrl: agentBase.replace(/\/$/, ''),
+    bearerToken: String(env.AGENT_BEARER_TOKEN || '').trim(),
+    cfClientId: String(env.CF_ACCESS_CLIENT_ID || '').trim(),
+    cfClientSecret: String(env.CF_ACCESS_CLIENT_SECRET || '').trim(),
+  } : null;
   return {
     base: base.replace(/\/$/, ''), token,
     apiKeys,
@@ -38,7 +52,9 @@ export function readConfig(env = process.env) {
     keyCooldownMs: cooldown * 1000,
     adminToken, encryptionKey, databaseUrl: env.DATABASE_URL || '',
     model: env.GEMINI_LIVE_MODEL || 'gemini-3.8-live',
+    toolModel: String(env.GEMINI_TOOL_MODEL || 'gemini-4-neon').trim(),
     googleSearch: ['true', '1', 'on', 'yes'].includes(String(env.GEMINI_GOOGLE_SEARCH || '').trim().toLowerCase()),
+    agent,
     voice: env.GEMINI_VOICE || 'Kore',
     instructions: env.ASSISTANT_INSTRUCTIONS ||
       "You are Shreeharsh Assistant. Be friendly and concise. Answer in the user's language. Keep spoken replies short.",
