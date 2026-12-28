@@ -7,6 +7,7 @@
 #include "face_renderer.h"
 #include "panel_diagnostics.h"
 #include "pocket_audio_codec.h"
+#include "scene_renderer.h"
 
 class PocketDisplay : public SpiLcdDisplay {
 public:
@@ -32,6 +33,7 @@ public:
     void WifiFeedback(const char* status, const char* detail = "");
     void PrintUiDiagnostics() const;
     bool PreviewExpression(const char* expression);
+    bool ShowScene(const char* name, uint32_t duration_ms = 20000);
     void ShowClock(bool show);
     void StartDisplayTest();
     void HoldDisplayTest(pocket::PanelPattern pattern);
@@ -45,6 +47,7 @@ private:
     std::unique_ptr<pocket::face::Renderer> renderer_;
     pocket::ClockState clock_state_;
     std::unique_ptr<pocket::ClockRenderer> clock_renderer_;
+    std::unique_ptr<pocket::SceneRenderer> scene_renderer_;
     std::unique_ptr<pocket::PanelDiagnostics> panel_diagnostics_;
     bool panel_test_active_ = false, panel_test_sequence_ = false;
     bool panel_test_restore_clock_ = false, panel_test_auto_ = false;
@@ -59,7 +62,7 @@ private:
     bool connected_ = false, power_save_ = false, subtitle_hidden_ = false;
     bool caption_is_dialogue_ = false;
     bool wifi_feedback_ = false;
-    uint64_t boot_at_ = 0, caption_until_ = 0;
+    uint64_t boot_at_ = 0, caption_until_ = 0, scene_until_ = 0;
     uint64_t emotion_until_ = 0, preview_until_ = 0, activity_at_ = 0, last_tick_ = 0;
     pocket::face::Mode emotion_mode_ = pocket::face::Mode::Idle;
     pocket::face::Mode preview_mode_ = pocket::face::Mode::Idle;
@@ -72,6 +75,7 @@ private:
     void UpdateClockMode();
     void BeginPanelTest(pocket::PanelPattern pattern, bool sequence);
     void EndPanelTest();
+    bool ApplyScene(const char* name, uint32_t duration_ms);
     void Caption(const char* text, uint32_t duration_ms = 8000, bool dialogue = false);
     static void RefreshEvent(lv_event_t* event);
 };

@@ -285,6 +285,11 @@ private:
         } else if (strncmp(command, "face ", 5) == 0 && display_) {
             if (!display_->PreviewExpression(command + 5))
                 ESP_LOGW(TAG, "Face preview requires idle/setup and a known expression");
+        } else if (strncmp(command, "scene ", 6) == 0 && display_) {
+            if (!display_->ShowScene(command + 6))
+                ESP_LOGW(TAG,
+                         "Scenes: snow fire rain storm stars moon sun hearts matrix confetti ocean "
+                         "rainbow off");
         } else if (strcmp(command, "setup") == 0)
 #if CONFIG_POCKET_HARDWARE_DIAGNOSTICS
             ESP_LOGI(TAG, "Offline diagnostics selected; use conversation firmware for Wi-Fi");
@@ -360,7 +365,7 @@ private:
             ESP_LOGI(TAG,
                      "Commands: handsfree on/off start stop cancel setup diag info colors home "
                      "displaytest display black/white "
-                     "clock timezone IANA_NAME face NAME mic "
+                     "clock timezone IANA_NAME face NAME scene NAME/off mic "
                      "testaudio tone [long/loud] "
                      "volume N "
                      "wifi-reset CONFIRM factory-reset CONFIRM");

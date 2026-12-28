@@ -227,10 +227,14 @@ test('Gemini Live declares free tools and hides storage tools when no store is a
   emotionCallbacks.onmessage({ toolCall: { functionCalls: [
     { id: 'e1', name: 'set_emotion', args: { emotion: 'Surprised' } },
     { id: 'e2', name: 'set_emotion', args: { emotion: 'not_a_real_face' } },
+    { id: 'e3', name: 'show_scene', args: { scene: 'Snow' } },
+    { id: 'e4', name: 'show_scene', args: { scene: 'volcano' } },
   ] } });
   for (let i = 0; i < 40 && !emotionResponses.length; i++) await new Promise(done => setTimeout(done, 10));
-  assert.deepEqual(emotions, ['surprised']);
+  assert.deepEqual(emotions, ['surprised', 'scene:snow']);
   assert.equal(emotionResponses[0].functionResponses[0].response.displayed, true);
   assert.match(emotionResponses[0].functionResponses[1].response.error, /Unsupported emotion/);
+  assert.equal(emotionResponses[0].functionResponses[2].response.displayed, true);
+  assert.match(emotionResponses[0].functionResponses[3].response.error, /Unsupported scene/);
   p5.close();
 });
