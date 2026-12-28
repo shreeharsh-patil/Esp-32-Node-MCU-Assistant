@@ -183,7 +183,8 @@ export function createBackend(config, providerFactory = openGemini, options = {}
             const provider = await providerFactory(runtime,
               content => { try { bridge.enqueue(content); journal?.observe(content); } catch { ws.close(1009, 'Reply exceeds bounds'); } },
               () => ws.close(1011, 'Voice provider unavailable'),
-              { signal: providerAbort.signal, memory, timezone: hello.timezone, store, deviceId: identity.id });
+              { signal: providerAbort.signal, memory, timezone: hello.timezone, store, deviceId: identity.id,
+                onEmotion: emotion => bridge.sendJson({ type: 'llm', emotion }) });
             if (closed || expired) { provider.close(); return; }
             bridge.provider = provider;
             bridge.sendJson({ type: 'hello', transport: 'websocket', session_id: sessionId,

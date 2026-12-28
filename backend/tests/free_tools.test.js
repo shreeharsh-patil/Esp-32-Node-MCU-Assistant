@@ -210,4 +210,27 @@ test('Gemini Live declares free tools and hides storage tools when no store is a
   });
   p4.close();
   assert.ok(toolsEnabled.some(tool => tool && typeof tool.googleSearch === 'object'));
+
+  // Verify set_emotion emits allowed emotions and rejects unsupported names.
+  const emotions = [];
+  const emotionResponses = [];
+  let emotionCallbacks;
+  const p5 = await openGemini(config, () => {}, () => {}, {
+    onEmotion: emotion => emotions.push(emotion),
+    createClient: () => ({ live: { connect: async options => {
+      emotionCallbacks = options.callbacks;
+      const names = options.config.tools[0].functionDeclarations.map(d => d.name);
+      assert.ok(names.includes('set_emotion'));
+      return { sendToolResponse: value => emotionResponses.push(value), sendRealtimeInput() {}, close() {} };
+    } } }),
+  });
+  emotionCallbacks.onmessage({ toolCall: { functionCalls: [
+    { id: 'e1', name: 'set_emotion', args: { emotion: 'Surprised' } },
+    { id: 'e2', name: 'set_emotion', args: { emotion: 'not_a_real_face' } },
+  ] } });
+  for (let i = 0; i < 40 && !emotionResponses.length; i++) await new Promise(done => setTimeout(done, 10));
+  assert.deepEqual(emotions, ['surprised']);
+  assert.equal(emotionResponses[0].functionResponses[0].response.displayed, true);
+  assert.match(emotionResponses[0].functionResponses[1].response.error, /Unsupported emotion/);
+  p5.close();
 });
